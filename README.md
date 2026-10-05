@@ -2,263 +2,407 @@
 
 # MeetSense AI
 
-A full-stack AI-powered meeting assistant that captures live speech, transcribes it in real time, and generates structured meeting insights using large language models.
+[![Backend CI](https://github.com/shreyashyadav1/MeetSense/actions/workflows/backend-ci.yml/badge.svg?branch=master)](https://github.com/shreyashyadav1/MeetSense/actions/workflows/backend-ci.yml) [![Frontend CI](https://github.com/shreyashyadav1/MeetSense/actions/workflows/frontend-ci.yml/badge.svg?branch=master)](https://github.com/shreyashyadav1/MeetSense/actions/workflows/frontend-ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Built as a portfolio project demonstrating production-grade full-stack engineering across real-time WebSockets, streaming speech-to-text, async Python, LLM-driven structured output, and containerized deployment.
+Meetings produce decisions and follow-ups that are easy to lose: whoever takes notes can't fully take part, and the notes are rarely complete. MeetSense records a meeting in the browser and streams the audio over a WebSocket to a FastAPI backend, which transcribes it live with Deepgram's nova-2 model (interim results and speaker diarization), pushes the transcript to everyone watching the meeting as it is spoken, and stores it in PostgreSQL. Once the meeting has ended, one click asks an LLM on Groq (Llama 3.3 70B by default) for a summary, action items, decisions, open questions and a follow-up email draft. Without API keys it runs in demo mode, sending a scripted transcript through the same streaming pipeline.
 
-**Live demo:** https://meet-sense.vercel.app
+> [!NOTE]
+> **Live demo:** the hosted backend is offline for now and will be restored. Until then the frontend at [meet-sense.vercel.app](https://meet-sense.vercel.app) can't load meetings or start a live stream. To try MeetSense, [run it locally](#running-locally); [demo mode](#demo-mode) needs no API keys, database or Redis.
 
----
+![Live meeting room in demo mode](docs/screenshots/meeting-room.png)
 
-## Table of Contents
+*Live meeting room in demo mode: final segments, an interim result still being spoken (its speaker is assigned once it is final), and the demo-mode badge.*
 
-- [Features](#features)
-- [Tech Stack](#tech-stack)
-- [Architecture](#architecture)
-- [Pages](#pages)
-- [API Reference](#api-reference)
-- [Database Schema](#database-schema)
-- [Environment Variables](#environment-variables)
-- [Local Development Setup](#local-development-setup)
-- [Docker Setup](#docker-setup)
-- [Project Phases](#project-phases)
+## Contents
+
 - [Screenshots](#screenshots)
+- [Architecture](#architecture)
+- [Streaming protocol (v2)](#streaming-protocol-v2)
+- [Design decisions and trade-offs](#design-decisions-and-trade-offs)
+- [Performance](#performance)
+- [Evaluation](#evaluation)
+- [Tech stack](#tech-stack)
+- [Running locally](#running-locally)
+- [Configuration](#configuration)
+- [API](#api)
+- [Testing and CI](#testing-and-ci)
+- [Project layout](#project-layout)
+- [Limitations and next steps](#limitations-and-next-steps)
 - [License](#license)
 
----
+## Screenshots
 
-## Features
+The live room, dashboard and meeting details were captured from a local run in demo mode, so their transcript is the scripted sample streamed through the real pipeline, not speech-to-text.
 
-- Live microphone capture with real-time speech-to-text transcription
-- Speaker identification — Speaker 1, 2, 3, 4 labeled per segment
-- Interim results (ghost text while speaking) + finalized transcript segments
-- AI-generated meeting insights:
-  - Executive summary
-  - Action items
-  - Key decisions
-  - Questions raised
-  - Follow-up email draft (one-click copy)
-- Persistent meeting history stored in PostgreSQL
-- Searchable meeting list on the dashboard
-- Rate-limited AI summarization endpoint (5 requests/min)
+| Dashboard | Meeting details |
+| --- | --- |
+| ![Dashboard with one live meeting](docs/screenshots/dashboard.png) | ![Meeting details with the stored transcript](docs/screenshots/meeting-detail.png) |
+| Meetings, newest first, refreshed every 10 s; one is still live. | The stored transcript in sequence order, and the insights panel before generation. |
 
----
+![AI insights for a sample standup](docs/screenshots/ai-insights.png)
 
-## Tech Stack
-
-| Layer | Technology |
-|---|---|
-| Frontend | React 19, TypeScript, Vite, React Router v6, Axios |
-| Styling | CSS custom properties, light theme |
-| Backend | Python 3.11, FastAPI, uvicorn (hot-reload) |
-| Real-time | WebSockets — browser to FastAPI to Deepgram |
-| Speech-to-Text | Deepgram nova-2, streaming WebSocket, WebM/Opus via MediaRecorder API |
-| AI / LLM | Groq API, llama-3.3-70b-versatile, structured JSON output |
-| Database | PostgreSQL via Supabase, SQLAlchemy 2.0 async, asyncpg driver |
-| Pub/Sub | Redis 7, redis-py asyncio |
-| Containerization | Docker, Docker Compose (backend, frontend/nginx, redis) |
-| Rate Limiting | slowapi |
-
----
+*AI insights generated by Groq for a scripted sample transcript. Captured in June 2026 on an earlier build; the insights panel is unchanged in the current UI.*
 
 ## Architecture
 
-```
-Browser (React + TypeScript)
-  │ MediaRecorder audio (WebM/Opus, 250ms chunks)
-  │ WebSocket binary frames
-  ▼
-FastAPI WebSocket Server
-  │ binary audio chunks
-  ▼
-Deepgram nova-2 (streaming STT)
-  │ transcript events (interim + final)
-  ▼
-Redis Pub/Sub  ──────────────────────► WebSocket → Browser (live transcript)
-  │
-  ▼ (on meeting end)
-Groq llama-3.3-70b
-  │ structured JSON insights
-  ▼
-PostgreSQL (Supabase)
-  meetings | transcript_segments | meeting_insights
-```
+```mermaid
+flowchart TB
+    rec["Browser: MediaRecorder<br/>WebM/Opus, 250 ms chunks"]
+    ws["FastAPI WebSocket<br/>/ws/meetings/{id}/stream"]
+    stt["Deepgram nova-2<br/>or scripted mock"]
+    hub["Per-meeting session hub<br/>sequence numbers, fan-out"]
+    viewers["Viewers<br/>every socket on the meeting"]
+    redis[("Redis pub/sub<br/>relay across instances")]
+    pg[("PostgreSQL<br/>SQLAlchemy async, Alembic")]
+    details["Browser: meeting details"]
+    rest["FastAPI REST<br/>POST /api/meetings/{id}/summarize"]
+    groq["Groq LLM, JSON mode<br/>Llama 3.3 70B by default"]
 
-The browser opens a single WebSocket to FastAPI. FastAPI proxies raw audio chunks upstream to Deepgram's streaming STT API. Deepgram returns interim and final transcript events, which FastAPI publishes to a Redis channel. A separate consumer reads from Redis and pushes transcript messages back down the WebSocket to the browser. On meeting end, the full transcript is sent to Groq for structured insight generation, and the result is persisted to PostgreSQL.
-
----
-
-## Pages
-
-| Route | Page | Description |
-|---|---|---|
-| `/` | Dashboard | Meeting history, search, create new meeting |
-| `/meeting/:id/live` | Meeting Room | Live transcript, mic controls, audio level meter |
-| `/meeting/:id` | Meeting Details | Full transcript + AI insights panel |
-
----
-
-## API Reference
-
-```
-POST   /api/meetings                    Create a new meeting
-GET    /api/meetings                    List all meetings
-GET    /api/meetings/{id}               Get a single meeting
-POST   /api/meetings/{id}/end           End a meeting
-GET    /api/meetings/{id}/transcript    Get transcript segments
-POST   /api/meetings/{id}/summarize     Generate AI insights  (rate limit: 5/min)
-GET    /api/meetings/{id}/insights      Fetch saved insights
-WS     /ws/meetings/{id}/stream         Live audio + transcript stream
+    rec -- "audio frames, v2 protocol" --> ws
+    ws -- "recorder's audio" --> stt
+    stt -- "interim and final results" --> hub
+    hub -- "status, transcript, error" --> viewers
+    hub -. "publish and subscribe" .-> redis
+    hub -- "final segments" --> pg
+    details -- "insights on demand" --> rest
+    rest -- "stored transcript" --> groq
+    rest -- "transcript and insights" --> pg
 ```
 
----
+1. **Capture.** The browser records the microphone with MediaRecorder (WebM/Opus, one chunk every 250 ms) and sends each chunk as a binary frame on `/ws/meetings/{id}/stream`.
+2. **Transcribe.** The first socket to send audio owns the meeting's transcription source: a Deepgram nova-2 stream opened on its first frame or, in demo mode, the scripted mock, started as soon as a socket connects. Every other socket on the meeting is a viewer.
+3. **Number, store, fan out.** The meeting's session gives each final result the next per-meeting sequence number, converts timestamps to seconds since the meeting started, stores final segments and queues every message to every socket on the meeting, in the same order.
+4. **Relay.** When Redis is reachable, the session also publishes on `meeting:{id}:segments` and delivers what other backend instances publish there. Without Redis, fan-out stays in process.
+5. **Summarize on demand.** `POST /api/meetings/{id}/summarize` sends the stored transcript to Groq in JSON mode, validates the reply and saves it. Later calls return the saved insights unless `?force=true` (the Regenerate button).
 
-## Database Schema
+PostgreSQL is reached through SQLAlchemy 2.0 async with asyncpg, and its schema is managed by Alembic migrations that the backend applies on startup. Without `DATABASE_URL`, or while PostgreSQL is unreachable (by default), an in-memory store serves requests.
 
-```sql
-meetings (
-  id           UUID PRIMARY KEY,
-  title        TEXT,
-  status       TEXT,        -- 'active' | 'ended'
-  started_at   TIMESTAMPTZ,
-  ended_at     TIMESTAMPTZ
-)
+| Table | Contents |
+| --- | --- |
+| `meetings` | `id`, `title`, `status` (`active` or `ended`), `started_at` (indexed), `ended_at` |
+| `transcript_segments` | `id`, `meeting_id`, `sequence`, `speaker`, `text`, `timestamp` (seconds since the meeting started), `confidence`, `is_final`; unique on (`meeting_id`, `sequence`) |
+| `meeting_insights` | one row per meeting: `summary`, `action_items`, `decisions`, `questions_raised` (JSON lists), `follow_up_email`, `generated_at`; replaced on regenerate |
 
-transcript_segments (
-  id           UUID PRIMARY KEY,
-  meeting_id   UUID REFERENCES meetings(id),
-  speaker      TEXT,        -- 'Speaker 1' .. 'Speaker 4'
-  text         TEXT,
-  timestamp    FLOAT,
-  confidence   FLOAT,
-  is_final     BOOLEAN
-)
+## Streaming protocol (v2)
 
-meeting_insights (
-  id               UUID PRIMARY KEY,
-  meeting_id       UUID REFERENCES meetings(id),
-  summary          TEXT,
-  action_items     TEXT[],
-  decisions        TEXT[],
-  questions_raised TEXT[],
-  follow_up_email  TEXT,
-  generated_at     TIMESTAMPTZ
-)
+Each open meeting tab holds one WebSocket at `/ws/meetings/{id}/stream`: binary frames carry audio, text frames carry JSON. The server's message models are in [`backend/app/models/ws.py`](backend/app/models/ws.py) and the browser's parser is in [`frontend/src/services/protocol.ts`](frontend/src/services/protocol.ts).
+
+| Direction | Message | Meaning |
+| --- | --- | --- |
+| client → server | binary frame | MediaRecorder audio (WebM/Opus or Ogg), sent only after `connected` |
+| client → server | `{"type": "ping"}` | heartbeat, answered with `{"type": "pong"}` |
+| client → server | `{"type": "stop"}` | flush the transcript, reply `stopped`, close with 1000 |
+| server → client | `{"type": "status", "status": "connected", "mode": "mock"}` | first message on every connection; `mode` is `deepgram` or `mock` |
+| server → client | `{"type": "transcript", ...}` | one segment: `id`, `meeting_id`, `sequence`, `speaker`, `text`, `timestamp`, `confidence`, `is_final`, and `emitted_at` (server clock, for latency measurement) |
+| server → client | `{"type": "status", "status": "stream_complete"}` | the transcription source has finished (the demo script ran out, or a stopped stream was flushed) |
+| server → client | `{"type": "status", "status": "stopped"}` | reply to `stop`, sent after the flush |
+| server → client | `{"type": "error", "code": "...", "message": "...", "retryable": true}` | a typed error, always followed by a close frame |
+
+**Sequence numbers.** Final segments are numbered 1, 2, 3, … per meeting. Before a session starts a source it reads the last stored number, so numbering continues across reconnects (and the demo script picks up where it stopped instead of starting over). An interim result carries the number its final version will get. The client orders segments by sequence, drops finals it already has and discards interim results that a newer segment has superseded; the load test checks every socket for gaps and duplicates by the same rule.
+
+**Typed errors.**
+
+| `code` | Close code | Retryable | Sent when |
+| --- | --- | --- | --- |
+| `meeting_not_found` | 1008 | no | the meeting id is unknown |
+| `meeting_ended` | 1008 | no | the meeting has already ended |
+| `origin_not_allowed` | 1008 | no | the browser's `Origin` is not in `ALLOWED_ORIGINS` |
+| `too_many_connections` | 1013 | yes | the client IP already has `WS_MAX_CONNECTIONS_PER_IP` streams open |
+| `session_time_limit` | 1008 | no | the connection reached `SESSION_MAX_SECONDS` |
+| `transcription_unavailable` | 1011 | yes | Deepgram can't be reached or dropped the stream |
+| `internal_error` | 1011 | yes | anything unexpected on the server |
+
+**Reconnect policy** ([`frontend/src/services/websocket.ts`](frontend/src/services/websocket.ts)):
+
+- Reconnect only after an abnormal close or an error with `"retryable": true`. A 1000 close or a non-retryable error ends the session.
+- At most 5 attempts, waiting 1, 2, 4, 8 and 16 s; after that the room shows *Disconnected* with a Retry button.
+- A connection that stays open for 10 s, or delivers a transcript, restores the full retry budget.
+- A ping goes out every 15 s. If nothing at all arrives between two pings, the link is treated as dead and reopened.
+- `stop` waits up to 5 s for `stopped` and never reconnects.
+- Every session gets a fresh MediaRecorder, because only a recording's first chunk carries the container header.
+
+## Design decisions and trade-offs
+
+- **Lazy Deepgram connection with KeepAlive.** A Deepgram stream opens when the recorder's first audio frame arrives, because that frame carries the WebM/Ogg header Deepgram uses to detect the encoding (no codec settings are hard-coded); viewers never open one. While the microphone is paused, the backend sends a KeepAlive every 5 s, since Deepgram closes a stream that receives neither audio nor KeepAlive for about 10 s. *Trade-off:* the Deepgram handshake adds to the latency of the first words.
+- **Flush before close.** Stopping a recording, or losing its socket, flushes the source before anything is torn down: the server sends Deepgram `CloseStream`, waits up to 3 s for the remaining final results to be published and stored, and only then answers `stopped` and closes with 1000. Before sending `stop`, the browser waits up to 1 s for MediaRecorder's last chunk. *Trade-off:* ending a meeting takes a moment longer; in exchange the last sentence isn't dropped.
+- **One transcription source per meeting.** Only the socket that owns the source is transcribed; audio from a second tab is ignored and logged. When the owner of a demo script leaves, a remaining viewer inherits it; a Deepgram stream ends with its owner, because its audio comes from that browser. *Trade-off:* no mixing of several microphones into one meeting, in exchange for a single ordered transcript per meeting.
+- **Recoverable storage fallback.** PostgreSQL is the primary store. When it can't be reached, a circuit breaker opens and retries with exponential backoff (2 s, doubling up to 60 s); meanwhile requests are served from memory (`ALLOW_MEMORY_FALLBACK=true`, the default) or fail fast with 503 (`false`, as Docker Compose sets it). Errors that aren't connectivity problems, such as bad data or SQL bugs, are raised rather than hidden by the fallback, and `/health` reports which store is serving. *Trade-off:* writes made during an outage stay in memory and aren't copied back.
+- **Single-instance assumption.** Source ownership, the per-IP socket count and the rate-limit counters live in process memory, so the backend is meant to run as one instance (the hosted deployment was a single service). Redis relays each meeting's messages between instances, so a viewer connected to another instance still sees the live transcript, but a meeting's audio has to reach one instance. *Trade-off:* simple and fast on one machine; scaling out needs routing by meeting id or an ownership lease in Redis.
+- **Proxy-aware rate limits.** uvicorn takes the client IP from `X-Forwarded-For` (`proxy_headers` with `FORWARDED_ALLOW_IPS`, default `*`), so limits apply per visitor behind Railway's edge or nginx: 20 new meetings per minute per IP (`CREATE_MEETING_RATE_LIMIT`), 5 insight requests per minute, and 3 concurrent streams (`WS_MAX_CONNECTIONS_PER_IP`). A 429 response carries `Retry-After`. WebSocket handshakes are also checked against `ALLOWED_ORIGINS`, so other sites can't open streams from a visitor's browser. *Trade-off:* `*` trusts any peer's header, so uvicorn must only be reachable through the proxy; otherwise restrict it to the proxy's address.
+- **Insights on demand, validated and cached.** Insights are generated when requested, not at meeting end. Groq runs in JSON mode, the reply is validated against a Pydantic model, and an unusable reply gets one corrective retry before the API returns 502. A per-meeting lock makes concurrent requests share one model call, and saved insights are returned until `?force=true`. Transcripts longer than `AI_MAX_TRANSCRIPT_CHARS` are cut in the middle: whole lines from the start (a third of the budget) and from the end are kept, and the gap is marked for the model.
+
+## Performance
+
+Measured with the asyncio WebSocket load generator in [`loadtest/`](loadtest/) against the live-stream endpoint. Full tables, commands and caveats are in [`loadtest/RESULTS.md`](loadtest/RESULTS.md).
+
+- **Date:** 2026-09-29
+- **Commit:** `d0beda3` (feat(api): make the create-meeting rate limit configurable)
+- **Machine:** MacBook Air, Apple M3, 8 GB RAM, macOS 26.5.2
+- **Setup:** backend run natively (Python 3.11.15); PostgreSQL 16 and Redis 7 in Docker; load generator on the same machine
+- **Mode:** `MOCK_TRANSCRIPTION=true`, so a scripted transcript and no Deepgram or Groq calls
+
+**Ramp to 200 concurrent meetings.** One streaming socket per meeting, each sending a 1,000-byte frame every 250 ms, in stages of 10, 50, 100 and 200 meetings held for 20 s each. All 200 sockets opened and closed cleanly (1000), no error frames, and 2,099 final segments arrived with 0 sequence gaps and 0 duplicates.
+
+| Concurrent meetings | Sockets opened in the stage | Time to `connected`, p50 / p95 | Ping RTT, p50 / p95 | Transcript delivery, p50 / p95 / p99 |
+| ---: | ---: | ---: | ---: | ---: |
+| 10 | 10 | 47.8 / 63.7 ms | 1.4 / 3.7 ms | 1.2 / 3.3 / 5.7 ms |
+| 50 | 40 | 124.6 / 142.8 ms | 1.4 / 4.1 ms | 0.8 / 2.6 / 8.3 ms |
+| 100 | 50 | 134.9 / 161.9 ms | 1.9 / 4.1 ms | 0.6 / 2.0 / 4.8 ms |
+| 200 | 100 | 173.6 / 213.2 ms | 2.5 / 18.6 ms | 0.4 / 2.3 / 7.9 ms |
+
+Backend CPU averaged 13.6 % of one core (max 38.2 %); RSS averaged 67.7 MB (max 116.1 MB). Time to `connected` grows with each stage because all of a stage's new sockets open in the same event-loop tick, a burst of handshakes on one asyncio loop rather than a steady-state cost. Transcript delivery p95 stays at or below 3.3 ms at every stage.
+
+**Fan-out: one streamer plus M viewers per meeting**, held for 30 s.
+
+| Run | Sockets | Final segments | Time to `connected`, p50 / p95 | Ping RTT, p50 / p95 | Transcript delivery, p50 / p95 / p99 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 15 meetings × 8 viewers | 135 | 1,304 | 3.7 / 11.3 ms | 1.0 / 3.7 ms | 1.6 / 4.7 / 6.4 ms |
+| 10 meetings × 20 viewers | 210 | 1,994 | 3.9 / 9.4 ms | 1.0 / 3.4 ms | 2.6 / 6.5 / 12.0 ms |
+
+Both runs: every socket opened and closed with 1000, no errors, 0 sequence gaps or duplicates. Backend CPU stayed under 21 % of one core (mean 6.1–6.3 %) and RSS peaked at 124 MB. Raising viewers per meeting from 8 to 20 moved delivery p95 from 4.7 to 6.5 ms, consistent with each message being queued for more subscribers.
+
+**What these numbers are, and aren't.** Transcript delivery is the client's receive time minus the server's `emitted_at` stamp, which is a true one-way latency only because client and server share a clock here. Mock mode isolates the transport and fan-out path (WebSocket accept, the per-meeting session, the Redis relay, per-subscriber queues) from speech-to-text latency; Deepgram mode and Groq under concurrent load were not measured. Backend, databases and load generator shared one 8 GB laptop, so these figures describe that machine's mock-mode ceiling, not the backend's limit on server hardware. The run also surfaced one fix: the 20-per-minute limit on `POST /api/meetings` stopped a single host from creating 200 meetings, so `d0beda3` made it configurable (`CREATE_MEETING_RATE_LIMIT`, default unchanged), and the numbers above come from the re-run.
+
+**Reproduce:**
+
+```bash
+# PostgreSQL 16 and Redis 7 on spare ports, plus the database the backend will use
+docker run -d --rm --name mse-postgres -e POSTGRES_PASSWORD=postgres -p 5434:5432 postgres:16
+docker run -d --rm --name mse-redis -p 6381:6379 redis:7
+until docker exec mse-postgres pg_isready -h 127.0.0.1 -U postgres >/dev/null; do sleep 1; done
+docker exec mse-postgres createdb -U postgres meetsense_test
+
+# Backend in mock mode, with the two per-IP limits raised for a single-host test
+cd backend
+python3.11 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt
+MOCK_TRANSCRIPTION=true \
+DATABASE_URL=postgresql://postgres:postgres@localhost:5434/meetsense_test \
+REDIS_URL=redis://localhost:6381 \
+ALLOW_MEMORY_FALLBACK=false \
+WS_MAX_CONNECTIONS_PER_IP=500 \
+CREATE_MEETING_RATE_LIMIT=1000/minute \
+.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --log-level warning &
+SERVER_PID=$!
+
+# The three runs above; each prints a summary and writes a JSON report to loadtest/results/
+cd ../loadtest
+../backend/.venv/bin/python -m wsload.run ramp \
+  --stages 10,50,100,200 --stage-hold 20 --server-pid $SERVER_PID
+../backend/.venv/bin/python -m wsload.run fanout \
+  --meetings 15 --viewers 8 --fanout-hold 30 --server-pid $SERVER_PID
+../backend/.venv/bin/python -m wsload.run fanout \
+  --meetings 10 --viewers 20 --fanout-hold 30 --server-pid $SERVER_PID
 ```
 
----
+## Evaluation
 
-## Environment Variables
+Two offline harnesses live in [`backend/evals/`](backend/evals/); the app never imports them. **Their results need Groq and Deepgram keys and haven't been published yet.** The scoring and orchestration code is covered by the unit tests with fake clients, so CI never calls either service.
 
-Create `backend/.env` from `backend/.env.example` and populate the following keys:
+**Insights eval.** Scores what `/summarize` produces against 20 synthetic meetings (fictional companies and people, covering standups, planning, incident reviews, sales calls and 1:1s), each with hand-written ground truth. It uses the app's transcript formatting, `GROQ_MODEL` and one-retry policy.
 
-```env
-# backend/.env
+| Metric | How it is scored |
+| --- | --- |
+| Action items: precision, recall, F1 | a predicted item matches an expected `{owner, task}` when the owner's name appears in it and its `difflib` similarity to the task is at least 0.6; greedy one-to-one matching |
+| Decisions and open questions: recall | the same fuzzy text match, without the owner check |
+| Summary coverage | a key point counts as covered when at least 60 % of its significant words appear in the summary |
+| Latency | wall-clock time of the Groq call or calls for each meeting |
+| Tokens per meeting-hour | prompt plus completion tokens over the fixtures' nominal durations; a dollar estimate only if you pass prices |
 
-DEEPGRAM_API_KEY=     # console.deepgram.com — free tier available
-GROQ_API_KEY=         # console.groq.com — free tier available
-DATABASE_URL=         # postgresql+asyncpg://postgres:password@host:5432/postgres
-REDIS_URL=            # redis://localhost:6379
+```bash
+cd backend
+GROQ_API_KEY=... .venv/bin/python -m evals.run_eval    # JSON report in evals/results/
 ```
 
-**Getting API keys:**
-- Deepgram: [console.deepgram.com](https://console.deepgram.com) — free tier includes 200 hours/month
-- Groq: [console.groq.com](https://console.groq.com) — free tier with generous rate limits
-- Supabase: [supabase.com](https://supabase.com) — free tier includes a hosted PostgreSQL instance
+**Word error rate.** `evals.wer` computes word-level WER (substitutions, deletions and insertions over reference words) after a documented normalization. `evals.transcribe_audio` produces the hypothesis by streaming an audio file through the same `DeepgramStreamer` the backend uses. No audio ships with the repository; bring a recording you have the rights to and a reference transcript.
 
----
+```bash
+DEEPGRAM_API_KEY=... .venv/bin/python -m evals.transcribe_audio meeting.webm > hypothesis.txt
+.venv/bin/python -m evals.wer reference.txt hypothesis.txt
+```
 
-## Local Development Setup
+Without its key, `run_eval` or `transcribe_audio` prints a message and exits 0. Matching rules and the fixture format: [`backend/evals/README.md`](backend/evals/README.md).
 
-### Prerequisites
+## Tech stack
 
-- Python 3.11+
-- Node.js 18+
-- Redis running locally (`redis-server` or via Docker)
-- A Supabase project (or any PostgreSQL instance)
+| Area | Technology |
+| --- | --- |
+| Frontend | React 19, TypeScript, Vite, React Router, Axios; Vitest and Testing Library |
+| Backend | Python 3.11, FastAPI, uvicorn, Pydantic v2 |
+| Live transcription | Deepgram nova-2 streaming API over WebSockets, with interim results and diarization; a scripted mock source for demo mode |
+| AI insights | Groq chat completions in JSON mode; default model `llama-3.3-70b-versatile` |
+| Storage | PostgreSQL with SQLAlchemy 2.0 async, asyncpg and Alembic; in-memory fallback |
+| Messaging | Redis pub/sub (redis-py asyncio), optional |
+| Rate limiting | slowapi |
+| Quality | pytest, ruff, ESLint, TypeScript compiler; GitHub Actions |
+| Delivery | Docker and Docker Compose (nginx serves the frontend); Railway config for the backend, Vercel config for the frontend |
+
+## Running locally
+
+Prerequisites: Python 3.11, Node.js 20.19 or newer (`frontend/.nvmrc` pins 24), and optionally Docker.
+
+### Demo mode
+
+Every backend setting has a working default, so a clean clone runs with an empty `backend/.env`:
+
+| Without | MeetSense uses |
+| --- | --- |
+| `DEEPGRAM_API_KEY` | the scripted mock transcript; the live room shows a *Demo mode — simulated transcript* badge and doesn't transcribe the microphone |
+| `GROQ_API_KEY` | no insights; *Generate AI Insights* reports that insights aren't configured (HTTP 503) |
+| `DATABASE_URL` | in-memory storage, cleared on restart |
+| `REDIS_URL` (blank) | in-process fan-out only |
 
 ### Backend
 
 ```bash
 git clone https://github.com/shreyashyadav1/MeetSense.git
 cd MeetSense/backend
-
-python -m venv .venv
-source .venv/bin/activate       # Windows: .venv\Scripts\activate
-
+python3.11 -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-
-cp .env.example .env            # fill in API keys and DATABASE_URL
-python main.py                  # starts on http://localhost:8000
+cp .env.example .env               # leave every value empty for demo mode, or add keys
+python main.py                     # http://localhost:8000, API docs at /docs
 ```
 
-The backend runs with uvicorn in hot-reload mode. The WebSocket endpoint is available at `ws://localhost:8000/ws/meetings/{id}/stream`.
+`python main.py` is the production entry point (Docker and Railway use it) and doesn't reload on code changes; while developing, run `uvicorn app.main:app --reload` instead. With `DATABASE_URL` set, the backend applies pending Alembic migrations at startup, and `postgres://` URLs with `?sslmode=require`, as hosting providers issue them, work unchanged.
 
 ### Frontend
 
-Open a second terminal:
+In a second terminal:
 
 ```bash
 cd MeetSense/frontend
-npm install
-npm run dev                     # starts on http://localhost:5173
+npm ci
+npm run dev                        # http://localhost:5173
 ```
 
-Vite proxies API and WebSocket requests to `localhost:8000` automatically during development.
+By default the app calls the backend at `http://localhost:8000`. To use another backend, copy `.env.example` to `.env.local` and set `VITE_API_URL`. Setting it to an empty value switches to same-origin URLs, which the Vite dev server proxies (`/api`, `/ws` and `/health`) to `localhost:8000`.
 
----
+### Docker Compose
 
-## Docker Setup
-
-Docker Compose brings up three services: FastAPI backend, React frontend served via nginx, and Redis.
+From the repository root:
 
 ```bash
-# From the project root
-cp backend/.env.example backend/.env   # fill in API keys and DATABASE_URL
-
 docker compose up --build
 ```
 
-| Service | URL |
-|---|---|
-| Frontend (nginx) | http://localhost |
-| Backend (FastAPI) | http://localhost:8000 |
-| Redis | localhost:6379 (internal) |
+| Service | What runs | Reachable at |
+| --- | --- | --- |
+| `frontend` | nginx serving the production build and proxying `/api` and `/ws` to the backend | http://localhost |
+| `backend` | the FastAPI image from `backend/Dockerfile`, running as a non-root user | http://localhost:8000 |
+| `postgres` | PostgreSQL 16, data in the `postgres-data` volume | the Compose network only |
+| `redis` | Redis 7 | the Compose network only |
 
-To tear down:
+`backend/.env` is optional here too (the Compose file marks it `required: false`, which needs Docker Compose v2.24 or newer), so the stack starts in demo mode with nothing but Docker. Compose points the backend at its own PostgreSQL and Redis and sets `ALLOW_MEMORY_FALLBACK=false`, so a database problem fails loudly instead of meetings quietly living in memory. Stop the stack with `docker compose down`; add `-v` to delete the database volume.
 
-```bash
-docker compose down
+### Real transcription and insights
+
+Add keys to `backend/.env` and restart the backend:
+
+```env
+DEEPGRAM_API_KEY=...   # console.deepgram.com
+GROQ_API_KEY=...       # console.groq.com
 ```
 
----
+With a Deepgram key the backend switches to live transcription automatically (`MOCK_TRANSCRIPTION` forces either mode). Browsers only grant microphone access on `localhost` or over HTTPS.
 
-## Project Phases
+## Configuration
 
-- Phase 1: React + FastAPI + WebSocket foundation
-- Phase 2: Microphone capture + Deepgram real-time STT
-- Phase 3: Groq AI insights (summary, action items, decisions, follow-up email)
-- Phase 4: PostgreSQL persistence via Supabase
-- Phase 5: Redis pub/sub, Docker Compose, rate limiting
+The backend reads environment variables and `backend/.env` ([`backend/app/core/config.py`](backend/app/core/config.py)). Every setting is optional.
 
----
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `DEEPGRAM_API_KEY` | empty | Deepgram key for live transcription |
+| `MOCK_TRANSCRIPTION` | empty | `true` or `false` forces a mode; empty means mock exactly when `DEEPGRAM_API_KEY` is empty |
+| `SESSION_MAX_SECONDS` | `1800` | longest time one stream connection may stay open |
+| `WS_MAX_CONNECTIONS_PER_IP` | `3` | concurrent stream sockets per client IP |
+| `GROQ_API_KEY` | empty | Groq key; empty disables insights (`/summarize` returns 503) |
+| `GROQ_MODEL` | `llama-3.3-70b-versatile` | model used for insights |
+| `GROQ_TEMPERATURE` | `0.3` | sampling temperature, 0 to 2 |
+| `GROQ_MAX_TOKENS` | `2048` | completion token limit |
+| `GROQ_TIMEOUT_SECONDS` | `30` | timeout for each Groq request |
+| `AI_MAX_TRANSCRIPT_CHARS` | `32000` | transcript budget for the prompt (at least 1000); longer transcripts are cut in the middle |
+| `DATABASE_URL` | empty | PostgreSQL URL; `postgres://`, `postgresql://` and `?sslmode=` are accepted. Empty: in-memory storage |
+| `DB_DISABLE_STATEMENT_CACHE` | `false` | `true` behind transaction-mode poolers (PgBouncer, the Supabase pooler on port 6543) |
+| `ALLOW_MEMORY_FALLBACK` | `true` | while PostgreSQL is unreachable: serve from memory (`true`) or return 503 (`false`) |
+| `REDIS_URL` | `redis://localhost:6379` | Redis for the cross-instance relay; blank disables it (`.env.example` leaves it blank) |
+| `ALLOWED_ORIGINS` | `http://localhost` and `http://127.0.0.1`, each also on ports 5173, 4173 and 3000, plus `https://meet-sense.vercel.app` | comma-separated origins for CORS and the WebSocket `Origin` check; `*` allows any. Keep `http://localhost` (Docker) and `http://localhost:5173` (Vite) when overriding it for local use |
+| `CREATE_MEETING_RATE_LIMIT` | `20/minute` | slowapi limit for `POST /api/meetings`, per client IP |
+| `FORWARDED_ALLOW_IPS` | `*` | proxies whose `X-Forwarded-For` is trusted (used by `python main.py`) |
+| `PORT` | `8000` | port for `python main.py` |
 
-## Screenshots
+Frontend, at build time: `VITE_API_URL`. Unset means `http://localhost:8000`; `https://host` puts REST on `https://host` and the stream on `wss://host`; an empty value means same-origin URLs, for the nginx image and the Vite dev proxy.
 
-### Dashboard
-![Dashboard](docs/screenshots/dashboard.png)
+Tests: `TEST_DATABASE_URL` (default `postgresql://postgres:postgres@localhost:5433/meetsense_test`) and `TEST_REDIS_URL` (default `redis://localhost:6380/0`).
 
-### Live Transcript with AI Insights Panel
-![Meeting Detail](docs/screenshots/meeting-detail.png)
+## API
 
-### AI Insights — Summary, Action Items, Decisions
-![AI Insights](docs/screenshots/ai-insights.png)
+Interactive OpenAPI docs are served at `/docs`. Errors are JSON with a readable `detail` string; validation errors (422) also carry the structured `errors` list.
 
-### Mobile View
-![Mobile](docs/screenshots/mobile.png)
+| Method | Path | Description |
+| --- | --- | --- |
+| `POST` | `/api/meetings` | Create a meeting from `{"title": "..."}` (1–120 characters after trimming); 201. Rate-limited per IP |
+| `GET` | `/api/meetings?limit=50&offset=0` | List meetings, newest first; `limit` 1–100 |
+| `GET` | `/api/meetings/{id}` | One meeting |
+| `POST` | `/api/meetings/{id}/end` | End an active meeting; 409 if it has already ended |
+| `GET` | `/api/meetings/{id}/transcript` | Stored final segments, in sequence order |
+| `POST` | `/api/meetings/{id}/summarize` | Generate insights, or return the saved ones; `?force=true` regenerates. 400 without a transcript, 502 if the model fails, 503 if not configured; 5 per minute per IP |
+| `GET` | `/api/meetings/{id}/insights` | Saved insights; 404 until generated |
+| `GET` | `/health` | Which backends are in use; 503 only when PostgreSQL is down and the memory fallback is disabled |
+| `WS` | `/ws/meetings/{id}/stream` | Live audio in, transcript out; see [Streaming protocol (v2)](#streaming-protocol-v2) |
 
----
+`/health` in demo mode returns `{"status": "degraded", "database": "memory", "redis": "unavailable", "transcription": "mock", "ai": "not_configured"}`; `status` is `ok` only when PostgreSQL and Redis are both in use.
+
+## Testing and CI
+
+| Suite | Tests | Run |
+| --- | --- | --- |
+| Backend, pytest | 156: 147 unit tests plus 9 integration tests against PostgreSQL and Redis | `cd backend && pip install -r requirements-dev.txt && pytest` |
+| Frontend, Vitest | 88, in 15 files | `cd frontend && npm ci && npm test` |
+
+The backend suite covers the WebSocket protocol (in process and against a live uvicorn server), source ownership, flush and reconnect behavior, store failover and recovery, migrations, the cross-instance Redis relay, the Deepgram streamer against a local fake server, insight generation and the eval scoring. It never calls Deepgram or Groq. The frontend suite covers the protocol parser, the socket client's backoff, retry budget, heartbeat and stop handshake (with a fake WebSocket), microphone capture (with fake media devices), transcript ordering, and the pages.
+
+Integration tests are skipped when the servers in `TEST_DATABASE_URL` and `TEST_REDIS_URL` aren't reachable. To run them locally:
+
+```bash
+docker run -d --rm -p 5433:5432 -e POSTGRES_PASSWORD=postgres postgres:16
+docker run -d --rm -p 6380:6379 redis:7
+cd backend && pytest
+```
+
+Static checks: `ruff check . && ruff format --check .` in `backend/`; `npm run lint && npm run typecheck && npm run build` in `frontend/`.
+
+GitHub Actions runs both suites on pull requests and on pushes to `master` that touch the relevant directory. **Backend CI** runs ruff, `alembic upgrade head` followed by `alembic check` (the migrations must match the models), and pytest with PostgreSQL 16 and Redis 7 service containers. **Frontend CI** runs lint, typecheck, tests and the production build on Node 24.
+
+## Project layout
+
+```text
+backend/
+  app/api/          REST routes, the WebSocket endpoint, /health
+  app/services/     session hub, Deepgram streamer, mock source, stores, Groq client, Redis
+  app/models/       API schemas and the WebSocket protocol (ws.py)
+  app/db/           ORM models, engine, migration runner
+  migrations/       Alembic revisions
+  evals/            insights eval and WER harness (offline)
+  tests/            pytest suite
+frontend/src/
+  services/         REST client, WebSocket client, protocol parser, microphone, health monitor
+  hooks/ pages/ components/
+loadtest/           WebSocket load generator and recorded results
+docker-compose.yml  postgres, redis, backend, frontend
+```
+
+## Limitations and next steps
+
+- **Hosted demo offline.** It will be restored; until then, run it locally.
+- **No accounts.** Anyone who can reach the API can list and read every meeting, and there is no delete endpoint. Next: per-user meetings behind authentication.
+- **One backend instance.** Source ownership, socket caps and rate-limit counters are per process. Next: route each meeting to one instance or hold source ownership in Redis, and move the counters there too.
+- **The live view starts when you join.** A socket that joins or reconnects mid-meeting gets no replay of earlier segments; the details page shows the full stored transcript. Next: on connect, send stored segments after the client's last sequence number, which the numbering already supports.
+- **Outage writes stay in memory.** Meetings created during a PostgreSQL outage aren't copied back once it recovers.
+- **Unbounded per-socket queues.** A viewer that reads slowly buffers messages in server memory; there is no drop policy yet.
+- **Transcription scope.** English only (`en-US`), the nova-2 model is fixed, and diarized speakers are labeled *Speaker N*. Demo mode doesn't transcribe the microphone.
+- **Insights.** Generated only on request, not at meeting end; very long transcripts lose their middle to the prompt budget.
+- **Measurement gaps.** The load test ran in mock mode on one laptop; Deepgram mode and concurrent insight generation are unmeasured, and the eval results are unpublished. Next: run both harnesses with keys and publish the numbers with their dates and commits.
 
 ## License
 
-MIT
+MIT; see [LICENSE](LICENSE).
