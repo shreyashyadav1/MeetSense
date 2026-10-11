@@ -4,7 +4,7 @@
 
 [![Backend CI](https://github.com/shreyashyadav1/MeetSense/actions/workflows/backend-ci.yml/badge.svg?branch=master)](https://github.com/shreyashyadav1/MeetSense/actions/workflows/backend-ci.yml) [![Frontend CI](https://github.com/shreyashyadav1/MeetSense/actions/workflows/frontend-ci.yml/badge.svg?branch=master)](https://github.com/shreyashyadav1/MeetSense/actions/workflows/frontend-ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Meetings produce decisions and follow-ups that are easy to lose: whoever takes notes can't fully take part, and the notes are rarely complete. MeetSense records a meeting in the browser and streams the audio over a WebSocket to a FastAPI backend, which transcribes it live with Deepgram's nova-2 model (interim results and speaker diarization), pushes the transcript to everyone watching the meeting as it is spoken, and stores it in PostgreSQL. Once the meeting has ended, one click asks an LLM on Groq (Llama 3.3 70B by default) for a summary, action items, decisions, open questions and a follow-up email draft. Without API keys it runs in demo mode, sending a scripted transcript through the same streaming pipeline.
+Meetings produce decisions and follow-ups that are easy to lose: whoever takes notes can't fully take part, and the notes are rarely complete. MeetSense records a meeting in the browser and streams the audio over a WebSocket to a FastAPI backend, which transcribes it live with Deepgram's nova-2 model (interim results and speaker diarization), pushes the transcript to everyone watching the meeting as it is spoken, and stores it in PostgreSQL. Once the meeting has ended, one click asks an LLM on Groq (`openai/gpt-oss-120b` by default) for a summary, action items, decisions, open questions and a follow-up email draft. Without API keys it runs in demo mode, sending a scripted transcript through the same streaming pipeline.
 
 > [!NOTE]
 > **Live demo:** the hosted backend is offline for now and will be restored. Until then the frontend at [meet-sense.vercel.app](https://meet-sense.vercel.app) can't load meetings or start a live stream. To try MeetSense, [run it locally](#running-locally); [demo mode](#demo-mode) needs no API keys, database or Redis.
@@ -56,7 +56,7 @@ flowchart TB
     pg[("PostgreSQL<br/>SQLAlchemy async, Alembic")]
     details["Browser: meeting details"]
     rest["FastAPI REST<br/>POST /api/meetings/{id}/summarize"]
-    groq["Groq LLM, JSON mode<br/>Llama 3.3 70B by default"]
+    groq["Groq LLM, JSON mode<br/>gpt-oss-120b by default"]
 
     rec -- "audio frames, v2 protocol" --> ws
     ws -- "recorder's audio" --> stt
@@ -229,7 +229,7 @@ Without its key, `run_eval` or `transcribe_audio` prints a message and exits 0. 
 | Frontend | React 19, TypeScript, Vite, React Router, Axios; Vitest and Testing Library |
 | Backend | Python 3.11, FastAPI, uvicorn, Pydantic v2 |
 | Live transcription | Deepgram nova-2 streaming API over WebSockets, with interim results and diarization; a scripted mock source for demo mode |
-| AI insights | Groq chat completions in JSON mode; default model `llama-3.3-70b-versatile` |
+| AI insights | Groq chat completions in JSON mode; default model `openai/gpt-oss-120b` with low reasoning effort (the project moved off `llama-3.3-70b-versatile` after Groq retired it for free and developer tiers on 2026-08-16) |
 | Storage | PostgreSQL with SQLAlchemy 2.0 async, asyncpg and Alembic; in-memory fallback |
 | Messaging | Redis pub/sub (redis-py asyncio), optional |
 | Rate limiting | slowapi |
@@ -316,9 +316,10 @@ The backend reads environment variables and `backend/.env` ([`backend/app/core/c
 | `SESSION_MAX_SECONDS` | `1800` | longest time one stream connection may stay open |
 | `WS_MAX_CONNECTIONS_PER_IP` | `3` | concurrent stream sockets per client IP |
 | `GROQ_API_KEY` | empty | Groq key; empty disables insights (`/summarize` returns 503) |
-| `GROQ_MODEL` | `llama-3.3-70b-versatile` | model used for insights |
+| `GROQ_MODEL` | `openai/gpt-oss-120b` | model used for insights; Groq retires models over time, so this is a setting rather than code |
+| `GROQ_REASONING_EFFORT` | `low` | `low`, `medium` or `high` for reasoning models such as gpt-oss; blank for models without reasoning |
 | `GROQ_TEMPERATURE` | `0.3` | sampling temperature, 0 to 2 |
-| `GROQ_MAX_TOKENS` | `2048` | completion token limit |
+| `GROQ_MAX_TOKENS` | `4096` | completion token limit, including the reasoning tokens gpt-oss spends before answering |
 | `GROQ_TIMEOUT_SECONDS` | `30` | timeout for each Groq request |
 | `AI_MAX_TRANSCRIPT_CHARS` | `32000` | transcript budget for the prompt (at least 1000); longer transcripts are cut in the middle |
 | `DATABASE_URL` | empty | PostgreSQL URL; `postgres://`, `postgresql://` and `?sslmode=` are accepted. Empty: in-memory storage |
