@@ -135,33 +135,33 @@ Each open meeting tab holds one WebSocket at `/ws/meetings/{id}/stream`: binary 
 
 Measured with the asyncio WebSocket load generator in [`loadtest/`](loadtest/) against the live-stream endpoint. Full tables, commands and caveats are in [`loadtest/RESULTS.md`](loadtest/RESULTS.md).
 
-- **Date:** 2026-09-29
-- **Commit:** `d0beda3` (feat(api): make the create-meeting rate limit configurable)
-- **Machine:** MacBook Air, Apple M3, 8 GB RAM, macOS 26.5.2
+- **Date:** 2026-10-10 (US Eastern; the runs took place 00:47–00:51 UTC on 2026-10-11)
+- **Commit:** `a6df65f` (fix(evals): send reasoning_effort the way production does), on the load-test branch rebased onto master `78bfede`. The load path is master plus `feat(ws): add a server emit timestamp to transcript messages` and `feat(api): make the create-meeting rate limit configurable`.
+- **Machine:** MacBook Air, Apple M3 (8 cores), 8 GB RAM, macOS 26.5.2, shared with other workloads and swapping during the runs; each run was gated on, and judged by, a machine-idle rule fixed in advance, and all three passed on the first attempt
 - **Setup:** backend run natively (Python 3.11.15); PostgreSQL 16 and Redis 7 in Docker; load generator on the same machine
 - **Mode:** `MOCK_TRANSCRIPTION=true`, so a scripted transcript and no Deepgram or Groq calls
 
-**Ramp to 200 concurrent meetings.** One streaming socket per meeting, each sending a 1,000-byte frame every 250 ms, in stages of 10, 50, 100 and 200 meetings held for 20 s each. All 200 sockets opened and closed cleanly (1000), no error frames, and 2,099 final segments arrived with 0 sequence gaps and 0 duplicates.
+**Ramp to 200 concurrent meetings.** One streaming socket per meeting, each sending a 1,000-byte frame every 250 ms, in stages of 10, 50, 100 and 200 meetings held for 20 s each. All 200 sockets opened and closed cleanly (1000), no error frames, and 2,071 final segments arrived with 0 sequence gaps and 0 duplicates.
 
 | Concurrent meetings | Sockets opened in the stage | Time to `connected`, p50 / p95 | Ping RTT, p50 / p95 | Transcript delivery, p50 / p95 / p99 |
 | ---: | ---: | ---: | ---: | ---: |
-| 10 | 10 | 47.8 / 63.7 ms | 1.4 / 3.7 ms | 1.2 / 3.3 / 5.7 ms |
-| 50 | 40 | 124.6 / 142.8 ms | 1.4 / 4.1 ms | 0.8 / 2.6 / 8.3 ms |
-| 100 | 50 | 134.9 / 161.9 ms | 1.9 / 4.1 ms | 0.6 / 2.0 / 4.8 ms |
-| 200 | 100 | 173.6 / 213.2 ms | 2.5 / 18.6 ms | 0.4 / 2.3 / 7.9 ms |
+| 10 | 10 | 68.0 / 71.4 ms | 0.8 / 3.0 ms | 0.8 / 1.9 / 5.0 ms |
+| 50 | 40 | 134.0 / 154.4 ms | 2.4 / 4.9 ms | 0.5 / 2.7 / 8.7 ms |
+| 100 | 50 | 136.7 / 185.8 ms | 1.8 / 11.5 ms | 0.4 / 2.4 / 26.6 ms |
+| 200 | 100 | 163.9 / 221.0 ms | 3.3 / 8.9 ms | 0.4 / 2.2 / 16.6 ms |
 
-Backend CPU averaged 13.6 % of one core (max 38.2 %); RSS averaged 67.7 MB (max 116.1 MB). Time to `connected` grows with each stage because all of a stage's new sockets open in the same event-loop tick, a burst of handshakes on one asyncio loop rather than a steady-state cost. Transcript delivery p95 stays at or below 3.3 ms at every stage.
+Backend CPU averaged 10.8 % of one core (max 74.5 %); RSS averaged 46.3 MB (max 109.7 MB). Transcript delivery p95 stays between 1.9 and 2.7 ms at every stage. Time to `connected` grows with the size of each burst, because all of a stage's new sockets open in the same event-loop tick, and tails widen from 100 meetings up (delivery p99 26.6 ms at 100). Before sending `connected`, each socket looks its meeting up in PostgreSQL through SQLAlchemy's default pool (5 connections plus 10 overflow), which is a candidate for the setup-time growth but has not been profiled.
 
 **Fan-out: one streamer plus M viewers per meeting**, held for 30 s.
 
 | Run | Sockets | Final segments | Time to `connected`, p50 / p95 | Ping RTT, p50 / p95 | Transcript delivery, p50 / p95 / p99 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 15 meetings × 8 viewers | 135 | 1,304 | 3.7 / 11.3 ms | 1.0 / 3.7 ms | 1.6 / 4.7 / 6.4 ms |
-| 10 meetings × 20 viewers | 210 | 1,994 | 3.9 / 9.4 ms | 1.0 / 3.4 ms | 2.6 / 6.5 / 12.0 ms |
+| 15 meetings × 8 viewers | 135 | 1,254 | 2.1 / 9.0 ms | 0.8 / 3.2 ms | 1.2 / 3.2 / 7.5 ms |
+| 10 meetings × 20 viewers | 210 | 2,034 | 4.0 / 144.2 ms | 0.9 / 3.8 ms | 2.8 / 5.9 / 17.3 ms |
 
-Both runs: every socket opened and closed with 1000, no errors, 0 sequence gaps or duplicates. Backend CPU stayed under 21 % of one core (mean 6.1–6.3 %) and RSS peaked at 124 MB. Raising viewers per meeting from 8 to 20 moved delivery p95 from 4.7 to 6.5 ms, consistent with each message being queued for more subscribers.
+Both runs: every socket opened and closed with 1000, no errors, 0 sequence gaps or duplicates. Backend CPU averaged 5.5 % and 6.8 % of one core (max 13.2 % and 29.9 %) and RSS peaked at 118.4 MB. Raising viewers per meeting from 8 to 20 moved delivery p95 from 3.2 to 5.9 ms, consistent with each message being queued for more subscribers. In the 10 × 20 run about 10 of the 210 sockets took 144–258 ms to receive `connected` while the median stayed at 4 ms, which looks like a short machine stall during swapping rather than a per-socket cost; it was not isolated.
 
-**What these numbers are, and aren't.** Transcript delivery is the client's receive time minus the server's `emitted_at` stamp, which is a true one-way latency only because client and server share a clock here. Mock mode isolates the transport and fan-out path (WebSocket accept, the per-meeting session, the Redis relay, per-subscriber queues) from speech-to-text latency; Deepgram mode and Groq under concurrent load were not measured. Backend, databases and load generator shared one 8 GB laptop, so these figures describe that machine's mock-mode ceiling, not the backend's limit on server hardware. The run also surfaced one fix: the 20-per-minute limit on `POST /api/meetings` stopped a single host from creating 200 meetings, so `d0beda3` made it configurable (`CREATE_MEETING_RATE_LIMIT`, default unchanged), and the numbers above come from the re-run.
+**What these numbers are, and aren't.** Transcript delivery is the client's receive time minus the server's `emitted_at` stamp, which is a true one-way latency only because client and server share a clock here. Mock mode isolates the transport and fan-out path (WebSocket accept, the per-meeting session, the Redis relay, per-subscriber queues) from speech-to-text latency; Deepgram mode and Groq under concurrent load were not measured. Backend, databases and load generator shared one busy 8 GB laptop, so these figures describe that machine's mock-mode behaviour, not the backend's limit on server hardware. The first run surfaced one fix: the 20-per-minute limit on `POST /api/meetings` stopped a single host from creating 200 meetings, so `feat(api): make the create-meeting rate limit configurable` added `CREATE_MEETING_RATE_LIMIT` (default unchanged).
 
 **Reproduce:**
 
