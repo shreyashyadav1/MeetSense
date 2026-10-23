@@ -97,6 +97,6 @@ async def test_a_database_created_by_create_all_is_adopted(postgres_url: str) ->
             "SELECT id, sequence FROM transcript_segments ORDER BY sequence"
         )
         assert [(row["id"], row["sequence"]) for row in rows] == [("b", 1), ("c", 2), ("a", 3)]
-        assert await connection.fetchval("SELECT version_num FROM alembic_version") == "0001"
+        assert await connection.fetchval("SELECT version_num FROM alembic_version") == "0002"
     finally:
         await connection.close()

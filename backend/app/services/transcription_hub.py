@@ -23,11 +23,13 @@ import uuid
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
+from opentelemetry.trace import Span, Status, StatusCode
 from redis.asyncio import Redis
 from redis.asyncio.client import PubSub
 
 from app.core.config import TranscriptionMode, settings
-from app.models.schemas import Meeting, TranscriptSegment
+from app.core.tracing import deepgram_cost_usd, get_tracer
+from app.models.schemas import Meeting, TranscriptSegment, UsageEvent
 from app.models.ws import ErrorCode, ErrorMessage, ServerMessage, StatusMessage, TranscriptMessage
 from app.services import deepgram_service, mock_transcription
 from app.services.redis_service import segment_channel
@@ -132,7 +134,7 @@ class MeetingSession:
         offset = max(0.0, (datetime.now(UTC) - self.meeting.started_at).total_seconds())
         self._source, self._source_mode = source, mode
         self._pump = asyncio.create_task(
-            self._run_source(source, offset), name=f"transcription-{self.meeting.id}"
+            self._run_source(source, mode, offset), name=f"transcription-{self.meeting.id}"
         )
 
     async def _open_source(self, mode: TranscriptionMode) -> TranscriptionSource | None:
@@ -185,20 +187,63 @@ class MeetingSession:
         self._owner = successor
         return True
 
-    async def _run_source(self, source: TranscriptionSource, offset: float) -> None:
+    async def _run_source(
+        self, source: TranscriptionSource, mode: TranscriptionMode, offset: float
+    ) -> None:
+        attributes = {
+            "meetsense.meeting_id": self.meeting.id,
+            "meetsense.transcription.mode": mode,
+        }
+        # A span per stream; a Deepgram stream also adds a usage event when it ends.
+        with get_tracer().start_as_current_span("transcribe", attributes=attributes) as span:
+            first_sequence = self._last_sequence
+            try:
+                failure = await self._consume(source, offset)
+                if failure is None:
+                    await self.publish(StatusMessage(status="stream_complete"))
+                else:
+                    span.set_status(Status(StatusCode.ERROR, failure.value))
+                    if (owner := self._owner) is not None:
+                        error = ErrorMessage.for_code(failure)
+                        owner.send(error)
+                        owner.close(error.close_code)
+            finally:
+                with contextlib.suppress(Exception):
+                    await source.aclose()
+                if self._source is source:
+                    self._owner = self._source = self._source_mode = self._pump = None
+                span.set_attribute(
+                    "meetsense.transcription.final_segments", self._last_sequence - first_sequence
+                )
+                if mode == "deepgram":
+                    await self._record_stream_usage(source, span)
+
+    async def _record_stream_usage(self, source: TranscriptionSource, span: Span) -> None:
+        seconds = round(float(getattr(source, "audio_seconds", 0.0)), 3)
+        cost = deepgram_cost_usd(seconds)
+        span.set_attribute("meetsense.transcription.audio_seconds", seconds)
+        span.set_attribute(
+            "meetsense.transcription.audio_seconds_reported",
+            bool(getattr(source, "audio_seconds_reported", False)),
+        )
+        if cost is not None:
+            span.set_attribute("meetsense.transcription.cost_usd", cost)
+        if seconds <= 0:
+            return
+        event = UsageEvent(
+            id=str(uuid.uuid4()),
+            meeting_id=self.meeting.id,
+            kind="transcription",
+            provider="deepgram",
+            model=deepgram_service.MODEL,
+            audio_seconds=seconds,
+            cost_usd=cost,
+            created_at=datetime.now(UTC),
+        )
         try:
-            failure = await self._consume(source, offset)
-            if failure is None:
-                await self.publish(StatusMessage(status="stream_complete"))
-            elif (owner := self._owner) is not None:
-                error = ErrorMessage.for_code(failure)
-                owner.send(error)
-                owner.close(error.close_code)
-        finally:
-            with contextlib.suppress(Exception):
-                await source.aclose()
-            if self._source is source:
-                self._owner = self._source = self._source_mode = self._pump = None
+            await self._hub.store.add_usage(event)
+        except Exception:
+            logger.exception("Could not record transcription usage for meeting %s", self.meeting.id)
 
     async def _consume(self, source: TranscriptionSource, offset: float) -> ErrorCode | None:
         try:

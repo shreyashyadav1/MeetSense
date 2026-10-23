@@ -6,7 +6,7 @@ import uuid
 from datetime import UTC, datetime
 from typing import Protocol
 
-from app.models.schemas import Meeting, MeetingInsights, TranscriptSegment
+from app.models.schemas import Meeting, MeetingInsights, TranscriptSegment, UsageEvent
 
 
 class MeetingStoreBackend(Protocol):
@@ -44,6 +44,14 @@ class MeetingStoreBackend(Protocol):
 
     async def get_insights(self, meeting_id: str) -> MeetingInsights | None: ...
 
+    async def add_usage(self, event: UsageEvent) -> None:
+        """Append a billed provider call to the meeting's usage ledger."""
+        ...
+
+    async def get_usage(self, meeting_id: str) -> list[UsageEvent]:
+        """The meeting's usage events, oldest first."""
+        ...
+
 
 class MeetingStore:
     """Process-local store, used when no database is configured or reachable.
@@ -56,6 +64,7 @@ class MeetingStore:
         self._meetings: dict[str, Meeting] = {}
         self._segments: dict[str, list[TranscriptSegment]] = {}
         self._insights: dict[str, MeetingInsights] = {}
+        self._usage: dict[str, list[UsageEvent]] = {}
 
     async def prepare(self) -> None:
         return None
@@ -105,3 +114,9 @@ class MeetingStore:
 
     async def get_insights(self, meeting_id: str) -> MeetingInsights | None:
         return self._insights.get(meeting_id)
+
+    async def add_usage(self, event: UsageEvent) -> None:
+        self._usage.setdefault(event.meeting_id, []).append(event)
+
+    async def get_usage(self, meeting_id: str) -> list[UsageEvent]:
+        return list(self._usage.get(meeting_id, []))

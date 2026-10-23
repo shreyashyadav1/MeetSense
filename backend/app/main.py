@@ -20,6 +20,12 @@ from app.api.meetings import router as meetings_router
 from app.api.websocket import router as websocket_router
 from app.core.config import settings
 from app.core.rate_limit import limiter, rate_limit_exceeded_handler
+from app.core.tracing import (
+    TRACE_ID_HEADER,
+    TracingMiddleware,
+    configure_tracing,
+    shutdown_tracing,
+)
 from app.services import ai_service
 from app.services.redis_service import close_redis
 from app.services.smart_meeting_store import DatabaseUnavailableError, smart_meeting_store
@@ -58,6 +64,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         await ai_service.close_client()
         await close_redis()
         await smart_meeting_store.shutdown()
+        shutdown_tracing()
 
 
 def _describe_validation_errors(errors: list[dict[str, Any]]) -> str:
@@ -92,11 +99,15 @@ async def _unhandled_error_handler(request: Request, exc: Exception) -> JSONResp
     return JSONResponse(status_code=500, content={"detail": "Internal server error."})
 
 
+VERSION = "0.4.0"
+
+
 def create_app() -> FastAPI:
+    configure_tracing(VERSION)
     app = FastAPI(
         title="MeetSense AI",
         description="Real-time meeting transcription and AI insights.",
-        version="0.4.0",
+        version=VERSION,
         lifespan=lifespan,
     )
 
@@ -111,7 +122,10 @@ def create_app() -> FastAPI:
         allow_origins=settings.allowed_origins,
         allow_methods=["GET", "POST"],
         allow_headers=["*"],
+        expose_headers=[TRACE_ID_HEADER],
     )
+    # Added last, so it is outermost and records the status the client gets.
+    app.add_middleware(TracingMiddleware)
 
     app.include_router(meetings_router, prefix="/api", tags=["Meetings"])
     app.include_router(websocket_router, prefix="/ws", tags=["WebSocket"])

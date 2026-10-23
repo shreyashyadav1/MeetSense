@@ -26,7 +26,7 @@ from sqlalchemy import exc as sa_exc
 
 from app.core.config import settings
 from app.db.base import dispose_engine
-from app.models.schemas import Meeting, MeetingInsights, TranscriptSegment
+from app.models.schemas import Meeting, MeetingInsights, TranscriptSegment, UsageEvent
 from app.services.meeting_store import MeetingStore, MeetingStoreBackend
 from app.services.pg_meeting_store import PgMeetingStore
 
@@ -216,6 +216,12 @@ class SmartMeetingStore:
 
     async def get_insights(self, meeting_id: str) -> MeetingInsights | None:
         return await self._run(lambda store: store.get_insights(meeting_id))
+
+    async def add_usage(self, event: UsageEvent) -> None:
+        await self._run(lambda store: store.add_usage(event))
+
+    async def get_usage(self, meeting_id: str) -> list[UsageEvent]:
+        return await self._run(lambda store: store.get_usage(meeting_id))
 
 
 smart_meeting_store = SmartMeetingStore()
