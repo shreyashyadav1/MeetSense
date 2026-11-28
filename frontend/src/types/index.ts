@@ -51,7 +51,7 @@ export interface LiveSegment extends TranscriptSegment {
 export interface StreamError {
   /**
    * Server codes: meeting_not_found, meeting_ended, origin_not_allowed,
-   * session_time_limit (not retryable); too_many_connections,
+   * session_time_limit (not retryable); too_many_connections, slow_consumer,
    * transcription_unavailable, internal_error (retryable).
    */
   code: string;
