@@ -68,6 +68,10 @@ class Settings(BaseSettings):
     mock_transcription: bool | None = None
     session_max_seconds: float = Field(default=1800, gt=0)
     ws_max_connections_per_ip: int = Field(default=3, ge=1)
+    # Messages queued for one stream socket whose client reads too slowly. When
+    # the queue is full, superseded interim results are dropped; if it is still
+    # full, the socket is closed with a retryable slow_consumer error.
+    ws_max_queued_messages: int = Field(default=256, ge=16)
 
     # --- AI insights ------------------------------------------------------
     groq_api_key: str = ""
