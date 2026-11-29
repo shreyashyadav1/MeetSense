@@ -883,4 +883,22 @@ describe('MeetingSocket gap fill', () => {
     expect(sequences(socket)).toEqual([1, 2, 3, 4]);
     expect(socket.getSnapshot().gapFill).toBe('idle');
   });
+
+  it('marks the lines it loads and counts each batch that adds any', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    FakeWebSocket.latest.accept();
+    loader.last.resolve(stored(1, 2));
+    await settle();
+    FakeWebSocket.latest.receive(transcriptFrame({ sequence: 3 }));
+
+    const { segments, lastFill } = socket.getSnapshot();
+    expect(segments.map((s) => s.restored === true)).toEqual([true, true, false]);
+    expect(lastFill).toEqual({ id: 1, lines: 2 });
+
+    FakeWebSocket.latest.receive({ type: 'status', status: 'stream_complete' });
+    loader.last.resolve(stored(3)); // nothing new
+    await settle();
+    expect(socket.getSnapshot().lastFill).toEqual({ id: 1, lines: 2 });
+  });
 });

@@ -1,6 +1,6 @@
 import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { ArrowDown } from 'lucide-react';
-import type { TranscriptSegment } from '../types';
+import type { LiveSegment, TranscriptSegment } from '../types';
 import { durationAttribute, formatClock } from '../utils/format';
 import { assignSpeakerColors, speakerLabel, UNKNOWN_SPEAKER_COLOR } from '../utils/speakers';
 import './TranscriptPanel.css';
@@ -19,6 +19,11 @@ interface TranscriptPanelProps {
   listening?: boolean;
   /** Shown when there is no transcript yet. */
   emptyMessage?: string;
+  /**
+   * Live only: the latest batch of lines loaded from the saved transcript to
+   * fill a gap. Screen readers hear it once, as a count, not line by line.
+   */
+  loadedEarlier?: { id: number; lines: number } | null;
 }
 
 /** Consecutive segments from the same speaker. */
@@ -75,17 +80,44 @@ const Turn: React.FC<TurnProps> = ({ group, color, interim = false, as: Element 
 
 /** How close to the end (in px) still counts as "reading the newest line". */
 const FOLLOW_SLACK_PX = 48;
+/** How many of the newest live lines the screen-reader log holds. */
+const ANNOUNCED_LINES = 5;
+
+const isRestored = (segment: TranscriptSegment): boolean =>
+  (segment as Partial<LiveSegment>).restored === true;
+
+/** The newest lines that arrived live rather than loaded to fill a gap, oldest first. */
+function newestLiveLines(segments: readonly TranscriptSegment[]): TranscriptSegment[] {
+  const lines: TranscriptSegment[] = [];
+  for (let index = segments.length - 1; index >= 0 && lines.length < ANNOUNCED_LINES; index -= 1) {
+    if (!isRestored(segments[index])) lines.unshift(segments[index]);
+  }
+  return lines;
+}
+
+/**
+ * How many lines come after the one with `id`: what is below the line the
+ * reader last saw. Lines loaded above it, from earlier in the meeting, don't count.
+ */
+function linesAfter(segments: readonly TranscriptSegment[], id: string | null): number {
+  if (id === null) return segments.length;
+  for (let index = segments.length - 1; index >= 0; index -= 1) {
+    if (segments[index].id === id) return segments.length - 1 - index;
+  }
+  return 0;
+}
 
 /**
  * Keeps a scroll container pinned to its newest content while the reader is
  * at the bottom, and leaves it alone as soon as they scroll back to re-read.
  */
-function useFollowLatest(enabled: boolean, lineCount: number) {
+function useFollowLatest(enabled: boolean, segments: readonly TranscriptSegment[]) {
   const scrollerRef = useRef<HTMLDivElement>(null);
   const contentRef = useRef<HTMLDivElement>(null);
   const followingRef = useRef(true);
   const [following, setFollowing] = useState(true);
-  const [linesWhenLeft, setLinesWhenLeft] = useState(0);
+  // The newest line when the reader scrolled away; the lines after it are new to them.
+  const [lastSeenId, setLastSeenId] = useState<string | null>(null);
 
   const pin = useCallback(() => {
     const scroller = scrollerRef.current;
@@ -114,7 +146,7 @@ function useFollowLatest(enabled: boolean, lineCount: number) {
     if (atEnd === followingRef.current) return;
     followingRef.current = atEnd;
     setFollowing(atEnd);
-    if (!atEnd) setLinesWhenLeft(lineCount);
+    if (!atEnd) setLastSeenId(segments.at(-1)?.id ?? null);
   };
 
   const jumpToLatest = () => {
@@ -127,7 +159,7 @@ function useFollowLatest(enabled: boolean, lineCount: number) {
     scrollerRef,
     contentRef,
     following,
-    newLines: following ? 0 : Math.max(0, lineCount - linesWhenLeft),
+    newLines: following ? 0 : linesAfter(segments, lastSeenId),
     handleScroll,
     jumpToLatest,
   };
@@ -140,6 +172,7 @@ export const TranscriptPanel = memo(function TranscriptPanel({
   variant = 'saved',
   listening = false,
   emptyMessage,
+  loadedEarlier = null,
 }: TranscriptPanelProps) {
   const live = variant === 'live';
 
@@ -154,7 +187,8 @@ export const TranscriptPanel = memo(function TranscriptPanel({
   const groups = useMemo(() => groupBySpeaker(segments), [segments]);
   const colorOf = (speaker: string) => speakerColors.get(speaker) ?? UNKNOWN_SPEAKER_COLOR;
   const { scrollerRef, contentRef, following, newLines, handleScroll, jumpToLatest } =
-    useFollowLatest(live, segments.length);
+    useFollowLatest(live, segments);
+  const announced = useMemo(() => newestLiveLines(segments), [segments]);
 
   const isEmpty = segments.length === 0 && !interimSegment;
   const showListening = isLive && listening && !interimSegment;
@@ -165,11 +199,7 @@ export const TranscriptPanel = memo(function TranscriptPanel({
     </p>
   ) : (
     <>
-      <ol
-        className="transcript__lines"
-        role={live ? 'log' : undefined}
-        aria-live={live ? 'polite' : undefined}
-      >
+      <ol className="transcript__lines">
         {groups.map((group) => (
           <Turn key={group.segments[0].id} group={group} color={colorOf(group.speaker)} />
         ))}
@@ -223,6 +253,22 @@ export const TranscriptPanel = memo(function TranscriptPanel({
           )}
         </button>
       )}
+
+      {/* What screen readers hear: each line as it arrives live, and a batch loaded to
+          fill a gap once, as a count. The visible list isn't live, so a batch inserted
+          into it isn't read out line by line. */}
+      <div className="visually-hidden" role="log" aria-live="polite">
+        {loadedEarlier && (
+          <p key={`loaded-${String(loadedEarlier.id)}`}>
+            {loadedEarlier.lines} earlier {loadedEarlier.lines === 1 ? 'line' : 'lines'} loaded
+          </p>
+        )}
+        {announced.map((segment) => (
+          <p key={segment.id}>
+            {speakerLabel(segment.speaker)}: {segment.text}
+          </p>
+        ))}
+      </div>
     </div>
   );
 });

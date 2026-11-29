@@ -46,7 +46,7 @@ const finiteOr = (value: unknown, fallback: number): number =>
 
 /**
  * A final segment from the stored transcript (REST) in the live stream's
- * shape, or null if it isn't one.
+ * shape, marked as restored, or null if it isn't one.
  */
 export function storedFinal(item: unknown): LiveSegment | null {
   if (typeof item !== 'object' || item === null) return null;
@@ -65,6 +65,7 @@ export function storedFinal(item: unknown): LiveSegment | null {
     confidence: finiteOr(segment.confidence, 0),
     is_final: true,
     sequence,
+    restored: true,
   };
 }
 

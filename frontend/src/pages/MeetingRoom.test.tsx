@@ -25,7 +25,7 @@ const meeting: Meeting = {
 const DEMO_BADGE = 'Demo mode';
 const DEMO_EXPLANATION = /plays a scripted sample meeting\. Your microphone isn’t transcribed/;
 
-const GAP_FILL_FAILED = /Lines from while the connection was down couldn’t be loaded/;
+const GAP_FILL_FAILED = /Some earlier lines couldn’t be loaded here\. The meeting page has the full transcript\./;
 
 beforeEach(() => {
   FakeWebSocket.install();

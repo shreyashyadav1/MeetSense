@@ -85,8 +85,8 @@ describe('storedFinal', () => {
     sequence: 3,
   };
 
-  it('turns a stored segment into a live final', () => {
-    expect(storedFinal(stored)).toEqual({ ...stored, is_final: true, sequence: 3 });
+  it('turns a stored segment into a live final marked as restored', () => {
+    expect(storedFinal(stored)).toEqual({ ...stored, is_final: true, sequence: 3, restored: true });
     expect(storedFinal({ ...stored, is_final: undefined })?.is_final).toBe(true);
   });
 
@@ -127,7 +127,8 @@ describe('parseStoredFinals', () => {
 });
 
 describe('mergeFinals', () => {
-  const restored = (sequence: number, overrides: Partial<LiveSegment> = {}) => segment(sequence, overrides);
+  const restored = (sequence: number, overrides: Partial<LiveSegment> = {}) =>
+    segment(sequence, { restored: true, ...overrides });
 
   it('merges a batch in sequence order, keeping finals it already has', () => {
     const live = apply(segment(1), segment(4), segment(6));

@@ -256,8 +256,7 @@ const MeetingRoomView: React.FC<{ meetingId: string }> = ({ meetingId }) => {
             <StreamNotice stream={stream} meetingHref={`/meeting/${meetingId}`} />
             {stream.gapFill === 'failed' && (
               <p className="rail-note" role="status">
-                Lines from while the connection was down couldn’t be loaded. The meeting page has the
-                full transcript.
+                Some earlier lines couldn’t be loaded here. The meeting page has the full transcript.
               </p>
             )}
           </section>
@@ -345,6 +344,7 @@ const MeetingRoomView: React.FC<{ meetingId: string }> = ({ meetingId }) => {
             isLive={!sessionOver && !stream.streamComplete}
             listening={listening}
             emptyMessage={describeEmptyTranscript(mic, stream)}
+            loadedEarlier={stream.lastFill}
           />
         </div>
       </div>

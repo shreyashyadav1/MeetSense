@@ -67,6 +67,8 @@ export interface MeetingSocketSnapshot {
   reconnect: ReconnectInfo | null;
   /** Catching up on finals missed while disconnected (or before joining). */
   gapFill: GapFillStatus;
+  /** The latest gap fill that added lines: how many, and an id that grows with each fill. */
+  lastFill: { id: number; lines: number } | null;
 }
 
 const INITIAL_SNAPSHOT: MeetingSocketSnapshot = {
@@ -79,6 +81,7 @@ const INITIAL_SNAPSHOT: MeetingSocketSnapshot = {
   error: null,
   reconnect: null,
   gapFill: 'idle',
+  lastFill: null,
 };
 
 export function meetingStreamUrl(meetingId: string, wsBaseUrl = apiConfig.wsBaseUrl): string {
@@ -462,8 +465,14 @@ export class MeetingSocket {
 
   /** Folds stored finals (in sequence order) into the transcript, without duplicates. */
   private mergeStored(finals: readonly LiveSegment[], settled: number): void {
-    const { segments, interim } = this.snapshot;
-    this.update({ ...mergeFinals({ segments, interim }, finals), gapFill: 'idle' });
+    const { segments, interim, lastFill } = this.snapshot;
+    const merged = mergeFinals({ segments, interim }, finals);
+    const lines = merged.segments.length - segments.length;
+    this.update({
+      ...merged,
+      gapFill: 'idle',
+      lastFill: lines > 0 ? { id: (lastFill?.id ?? 0) + 1, lines } : lastFill,
+    });
     // Anything up to the highest returned number that is still missing isn't stored at all.
     const highest = Math.max(settled, finals.at(-1)?.sequence ?? settled);
     this.knownThrough = Math.max(this.knownThrough, highest);

@@ -46,6 +46,8 @@ export interface LiveSegment extends TranscriptSegment {
   /** Monotonic per meeting, including across reconnects. */
   sequence: number;
   is_final: boolean;
+  /** Loaded from the stored transcript to fill a gap, rather than received live. */
+  restored?: boolean;
 }
 
 export interface StreamError {
