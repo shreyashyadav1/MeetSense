@@ -114,7 +114,9 @@ def test_transcript_after_a_sequence_returns_only_later_segments(client: TestCli
     assert sequences(2) == [3, 4, 5]
     assert sequences(5) == []
     assert sequences(99) == []
-    assert client.get(url, params={"after_sequence": -1}).status_code == 422
+    assert sequences(2**31 - 1) == []
+    for bad in (-1, 2**31):  # outside the 32-bit sequence column
+        assert client.get(url, params={"after_sequence": bad}).status_code == 422
     assert client.get(url, params={"after_sequence": "two"}).status_code == 422
 
 
