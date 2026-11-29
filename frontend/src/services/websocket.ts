@@ -9,8 +9,15 @@ import type {
 import { parseServerMessage } from './protocol';
 import { applySegment } from './transcript';
 
-/** Delay before each reconnect attempt; the list length is the retry budget. */
+/** Longest wait before each reconnect attempt; the list length is the retry budget. */
 export const RECONNECT_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000, 8_000, 16_000];
+/**
+ * Each wait is shortened by a random part of up to this fraction of itself, so
+ * clients dropped at the same moment (a server restart) spread their retries
+ * instead of reconnecting in lockstep. Waits never grow, so the budget still
+ * runs out within 31 s, and it lasts at least half that.
+ */
+export const RECONNECT_JITTER = 0.5;
 /** A connection that stays open this long is healthy and earns back the retry budget. */
 export const STABLE_CONNECTION_MS = 10_000;
 /** Ping interval. If nothing at all arrives between two pings the connection is presumed dead. */
@@ -66,15 +73,29 @@ export function meetingStreamUrl(meetingId: string, wsBaseUrl = apiConfig.wsBase
 }
 
 /**
+ * The wait before a retry: `baseMs` less a random part of up to
+ * RECONNECT_JITTER of it. `random` returns numbers in [0, 1), like Math.random.
+ */
+export function jitteredDelay(baseMs: number, random: () => number = Math.random): number {
+  return Math.round(baseMs * (1 - RECONNECT_JITTER * random()));
+}
+
+export interface MeetingSocketOptions {
+  /** Random numbers in [0, 1) for the reconnect jitter; Math.random by default. */
+  random?: () => number;
+}
+
+/**
  * Client for a meeting's live transcription stream.
  *
- * Owns the connection lifecycle (heartbeat, reconnect with exponential
- * backoff, the stop handshake) and the transcript received so far. State is
+ * Owns the connection lifecycle (heartbeat, reconnect with jittered
+ * exponential backoff, the stop handshake) and the transcript received so far. State is
  * exposed as immutable snapshots through subscribe/getSnapshot, so React can
  * read it with useSyncExternalStore.
  */
 export class MeetingSocket {
   readonly url: string;
+  private readonly random: () => number;
 
   private snapshot = INITIAL_SNAPSHOT;
   private readonly listeners = new Set<() => void>();
@@ -92,8 +113,9 @@ export class MeetingSocket {
   private stopTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(url: string) {
+  constructor(url: string, { random = Math.random }: MeetingSocketOptions = {}) {
     this.url = url;
+    this.random = random;
   }
 
   subscribe = (listener: () => void): (() => void) => {
@@ -262,7 +284,7 @@ export class MeetingSocket {
       return;
     }
 
-    const delayMs = RECONNECT_DELAYS_MS[this.attempts];
+    const delayMs = jitteredDelay(RECONNECT_DELAYS_MS[this.attempts], this.random);
     this.attempts += 1;
     this.update({
       status: 'reconnecting',

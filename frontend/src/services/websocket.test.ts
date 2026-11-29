@@ -4,8 +4,10 @@ import {
   HEARTBEAT_INTERVAL_MS,
   MeetingSocket,
   RECONNECT_DELAYS_MS,
+  RECONNECT_JITTER,
   STABLE_CONNECTION_MS,
   STOP_TIMEOUT_MS,
+  jitteredDelay,
   meetingStreamUrl,
 } from './websocket';
 
@@ -20,10 +22,25 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+/** A random source that always draws 0, so every wait is its full base delay. */
+const NO_JITTER = () => 0;
+
 function connect(): MeetingSocket {
-  const socket = new MeetingSocket(STREAM_URL);
+  const socket = new MeetingSocket(STREAM_URL, { random: NO_JITTER });
   socket.connect();
   return socket;
+}
+
+/** Deterministic numbers in [0, 1) from a seed (mulberry32). */
+function seededRandom(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = state;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 /** Drops the current connection abnormally and waits out the backoff delay. */
@@ -93,7 +110,7 @@ describe('MeetingSocket session', () => {
 });
 
 describe('MeetingSocket reconnect policy', () => {
-  it('backs off 1, 2, 4, 8 and 16 seconds, then gives up', () => {
+  it('backs off at most 1, 2, 4, 8 and 16 seconds, then gives up', () => {
     const socket = connect();
 
     RECONNECT_DELAYS_MS.forEach((delayMs, index) => {
@@ -270,6 +287,68 @@ describe('MeetingSocket reconnect policy', () => {
     vi.advanceTimersByTime(HEARTBEAT_INTERVAL_MS);
     expect(socket.getSnapshot().status).toBe('reconnecting');
     expect(ws.closedByClient).toBe(1000);
+  });
+});
+
+describe('MeetingSocket reconnect jitter', () => {
+  it('waits between half and all of each base delay, as the random source decides', () => {
+    const draws = [0.5, 0, 0.999, 0.25, 1 - Number.EPSILON];
+    const random = vi.fn(() => draws.shift() ?? 0);
+    const socket = new MeetingSocket(STREAM_URL, { random });
+    socket.connect();
+
+    const waits: number[] = [];
+    for (let attempt = 1; attempt <= RECONNECT_DELAYS_MS.length; attempt += 1) {
+      FakeWebSocket.latest.serverClose(1006);
+      const reconnect = socket.getSnapshot().reconnect;
+      expect(reconnect).toMatchObject({ attempt, maxAttempts: RECONNECT_DELAYS_MS.length });
+      const delayMs = reconnect?.delayMs ?? 0;
+      waits.push(delayMs);
+
+      const created = FakeWebSocket.instances.length;
+      vi.advanceTimersByTime(delayMs - 1);
+      expect(FakeWebSocket.instances).toHaveLength(created);
+      vi.advanceTimersByTime(1);
+      expect(FakeWebSocket.instances).toHaveLength(created + 1);
+    }
+
+    // 1000 × (1 − 0.5 × 0.5), 2000 × 1, 4000 × (1 − 0.5 × 0.999), 8000 × 0.875, 16000 × ~0.5
+    expect(waits).toEqual([750, 2000, 2002, 7000, 8000]);
+    expect(random).toHaveBeenCalledTimes(5);
+
+    // Jitter changes the waits, not the budget: the sixth drop gives up.
+    FakeWebSocket.latest.serverClose(1006);
+    expect(socket.getSnapshot()).toMatchObject({ status: 'failed', error: { code: 'connection_lost' } });
+  });
+
+  it('spreads the first retries of clients dropped together across half the base delay', () => {
+    const random = seededRandom(42);
+    const firstWaits = Array.from({ length: 200 }, () => {
+      const socket = new MeetingSocket(STREAM_URL, { random });
+      socket.connect();
+      FakeWebSocket.latest.serverClose(1006);
+      const delayMs = socket.getSnapshot().reconnect?.delayMs ?? 0;
+      socket.disconnect();
+      return delayMs;
+    });
+
+    const base = RECONNECT_DELAYS_MS[0];
+    expect(Math.min(...firstWaits)).toBeGreaterThanOrEqual(base * (1 - RECONNECT_JITTER));
+    expect(Math.max(...firstWaits)).toBeLessThanOrEqual(base);
+    // Not in lockstep: the waits cover the window instead of bunching up.
+    expect(Math.min(...firstWaits)).toBeLessThan(base * 0.55);
+    expect(Math.max(...firstWaits)).toBeGreaterThan(base * 0.95);
+    expect(new Set(firstWaits).size).toBeGreaterThan(100);
+  });
+
+  it('uses Math.random unless given a random source', () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.5);
+    expect(jitteredDelay(4_000)).toBe(3_000);
+
+    const socket = new MeetingSocket(STREAM_URL);
+    socket.connect();
+    FakeWebSocket.latest.serverClose(1006);
+    expect(socket.getSnapshot().reconnect).toMatchObject({ attempt: 1, delayMs: 750 });
   });
 });
 
