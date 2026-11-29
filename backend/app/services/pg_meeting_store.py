@@ -11,8 +11,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.db.base import get_engine, get_session_factory
 from app.db.migrations import upgrade_to_head
-from app.db.models import MeetingInsightsORM, MeetingORM, TranscriptSegmentORM
-from app.models.schemas import Meeting, MeetingInsights, TranscriptSegment
+from app.db.models import MeetingInsightsORM, MeetingORM, TranscriptSegmentORM, UsageEventORM
+from app.models.schemas import Meeting, MeetingInsights, TranscriptSegment, UsageEvent
 
 
 class PgMeetingStore:
@@ -122,3 +122,20 @@ class PgMeetingStore:
         async with self._session() as session:
             row = await session.scalar(query)
         return MeetingInsights.model_validate(row) if row is not None else None
+
+    # --- Usage --------------------------------------------------------------
+
+    async def add_usage(self, event: UsageEvent) -> None:
+        async with self._session() as session:
+            session.add(UsageEventORM(**event.model_dump()))
+            await session.commit()
+
+    async def get_usage(self, meeting_id: str) -> list[UsageEvent]:
+        query = (
+            select(UsageEventORM)
+            .where(UsageEventORM.meeting_id == meeting_id)
+            .order_by(UsageEventORM.created_at, UsageEventORM.id)
+        )
+        async with self._session() as session:
+            rows = (await session.scalars(query)).all()
+        return [UsageEvent.model_validate(row) for row in rows]

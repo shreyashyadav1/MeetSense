@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime
@@ -10,10 +11,12 @@ from datetime import UTC, datetime
 import groq
 from groq import AsyncGroq
 from groq.types.chat import ChatCompletionMessageParam
+from opentelemetry.trace import SpanKind
 from pydantic import BaseModel, Field, ValidationError
 
 from app.core.config import settings
-from app.models.schemas import MeetingInsights, TranscriptSegment
+from app.core.tracing import get_tracer, groq_cost_usd
+from app.models.schemas import MeetingInsights, TranscriptSegment, UsageEvent
 
 logger = logging.getLogger(__name__)
 
@@ -131,7 +134,13 @@ async def generate_insights(
     meeting_id: str,
     meeting_title: str,
     segments: Sequence[TranscriptSegment],
+    usage: list[UsageEvent] | None = None,
 ) -> MeetingInsights:
+    """Ask the model for the meeting's insights.
+
+    Every completion Groq answered is appended to ``usage``, including those
+    of a request that fails afterwards, because Groq bills for them.
+    """
     if not settings.groq_api_key:
         raise AINotConfiguredError("GROQ_API_KEY is not set")
     final_segments = [s for s in segments if s.is_final]
@@ -164,7 +173,7 @@ async def generate_insights(
         len(final_segments),
         settings.groq_model,
     )
-    content = await _request_insights(meeting_id, messages)
+    content = await _request_insights(meeting_id, messages, usage if usage is not None else [])
     return MeetingInsights(
         id=str(uuid.uuid4()),
         meeting_id=meeting_id,
@@ -174,10 +183,10 @@ async def generate_insights(
 
 
 async def _request_insights(
-    meeting_id: str, messages: list[ChatCompletionMessageParam]
+    meeting_id: str, messages: list[ChatCompletionMessageParam], usage: list[UsageEvent]
 ) -> _InsightsContent:
     """Ask for insights; if the reply is unusable, say so and ask once more."""
-    reply = await _complete(messages)
+    reply = await _complete(meeting_id, messages, usage)
     try:
         return _InsightsContent.model_validate_json(reply or "")
     except ValidationError as error:
@@ -191,32 +200,81 @@ async def _request_insights(
         {"role": "assistant", "content": reply or ""},
         {"role": "user", "content": CORRECTION_PROMPT},
     ]
-    reply = await _complete(retry_messages)
+    reply = await _complete(meeting_id, retry_messages, usage)
     try:
         return _InsightsContent.model_validate_json(reply or "")
     except ValidationError as error:
         raise AIResponseError(f"model reply failed validation twice: {error}") from error
 
 
-async def _complete(messages: list[ChatCompletionMessageParam]) -> str | None:
-    """Run one chat completion in JSON mode; None if Groq rejected the JSON it generated."""
+async def _complete(
+    meeting_id: str, messages: list[ChatCompletionMessageParam], usage: list[UsageEvent]
+) -> str | None:
+    """Run one chat completion in JSON mode; None if Groq rejected the JSON it generated.
+
+    Traced as a client span with gen_ai.* attributes; a completion Groq
+    answered is appended to ``usage`` with its tokens and estimated cost.
+    """
     effort = settings.groq_reasoning_effort
     reasoning = {"reasoning_effort": effort} if effort else {}
-    try:
-        response = await _get_client().chat.completions.create(
-            model=settings.groq_model,
-            messages=messages,
-            temperature=settings.groq_temperature,
-            max_tokens=settings.groq_max_tokens,
-            response_format={"type": "json_object"},
-            **reasoning,
+    model = settings.groq_model
+    attributes = {
+        "gen_ai.operation.name": "chat",
+        "gen_ai.provider.name": "groq",
+        "gen_ai.request.model": model,
+        "gen_ai.request.temperature": settings.groq_temperature,
+        "gen_ai.request.max_tokens": settings.groq_max_tokens,
+        "meetsense.meeting_id": meeting_id,
+    }
+    with get_tracer().start_as_current_span(
+        f"chat {model}", kind=SpanKind.CLIENT, attributes=attributes
+    ) as span:
+        started = time.perf_counter()
+        try:
+            response = await _get_client().chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=settings.groq_temperature,
+                max_tokens=settings.groq_max_tokens,
+                response_format={"type": "json_object"},
+                **reasoning,
+            )
+        except groq.BadRequestError as error:
+            if _is_json_validation_failure(error):
+                span.set_attribute("meetsense.llm.json_validate_failed", True)
+                return None
+            raise AIUpstreamError(f"Groq rejected the request: {error}") from error
+        except groq.APIError as error:
+            raise AIUpstreamError(f"Groq request failed: {error}") from error
+        finally:
+            span.set_attribute(
+                "meetsense.llm.duration_ms", round((time.perf_counter() - started) * 1000, 1)
+            )
+
+        tokens = getattr(response, "usage", None)
+        input_tokens = getattr(tokens, "prompt_tokens", 0) or 0
+        output_tokens = getattr(tokens, "completion_tokens", 0) or 0
+        cost = groq_cost_usd(input_tokens, output_tokens)
+        span.set_attribute("gen_ai.usage.input_tokens", input_tokens)
+        span.set_attribute("gen_ai.usage.output_tokens", output_tokens)
+        if cost is not None:
+            span.set_attribute("meetsense.llm.cost_usd", cost)
+        response_model = getattr(response, "model", None)
+        if isinstance(response_model, str):
+            span.set_attribute("gen_ai.response.model", response_model)
+        usage.append(
+            UsageEvent(
+                id=str(uuid.uuid4()),
+                meeting_id=meeting_id,
+                kind="insights",
+                provider="groq",
+                model=response_model if isinstance(response_model, str) else model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cost_usd=cost,
+                created_at=datetime.now(UTC),
+            )
         )
-    except groq.BadRequestError as error:
-        if _is_json_validation_failure(error):
-            return None
-        raise AIUpstreamError(f"Groq rejected the request: {error}") from error
-    except groq.APIError as error:
-        raise AIUpstreamError(f"Groq request failed: {error}") from error
     if not response.choices:
         return None
     return response.choices[0].message.content

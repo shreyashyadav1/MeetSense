@@ -71,12 +71,10 @@ async def test_bad_json_is_retried_once_and_tokens_from_both_calls_are_summed() 
 
     assert result.content is not None
     assert result.retried is True
-    first_call, retry_call = client.requests
-    first_tokens = sum(len(m["content"]) for m in first_call["messages"]) // 4
-    retry_tokens = sum(len(m["content"]) for m in retry_call["messages"]) // 4
+    assert len(client.requests) == 2
     # Both calls' prompt tokens count, not just the last one.
-    assert result.prompt_tokens == first_tokens + retry_tokens
-    assert result.prompt_tokens > first_tokens
+    assert result.prompt_tokens == 2 * FakeGroq.PROMPT_TOKENS
+    assert result.completion_tokens == 2 * FakeGroq.COMPLETION_TOKENS
 
 
 def json_validation_error() -> groq.BadRequestError:

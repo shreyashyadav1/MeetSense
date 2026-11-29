@@ -97,6 +97,20 @@ class Settings(BaseSettings):
     github_api_url: str = "https://api.github.com"
     github_timeout_seconds: float = Field(default=15, gt=0)
 
+    # --- Tracing and cost (app/core/tracing.py) -----------------------------
+    # Export OpenTelemetry spans over OTLP gRPC; spans and trace ids exist either way.
+    tracing_enabled: bool = False
+    otel_exporter_otlp_endpoint: str = "http://localhost:4317"
+    otel_service_name: str = "meetsense-api"
+    # Groq on-demand list price for openai/gpt-oss-120b (the default GROQ_MODEL), USD
+    # per million tokens (https://console.groq.com/docs/models, checked 2026-10-10).
+    # Update them with GROQ_MODEL; blank means unknown and leaves calls unpriced.
+    groq_input_usd_per_mtok: float | None = Field(default=0.15, ge=0)
+    groq_output_usd_per_mtok: float | None = Field(default=0.60, ge=0)
+    # Deepgram pay-as-you-go streaming: Nova-2 $0.35/h plus diarization $0.12/h
+    # (https://deepgram.com/pricing, checked 2026-10-23). Billed per second of audio.
+    deepgram_usd_per_audio_hour: float | None = Field(default=0.47, ge=0)
+
     # --- Persistence ------------------------------------------------------
     database_url: str = ""
     # Required behind transaction-mode poolers (PgBouncer, Supabase :6543).
@@ -125,6 +139,18 @@ class Settings(BaseSettings):
     @field_validator("mock_transcription", mode="before")
     @classmethod
     def _blank_means_auto(cls, value: Any) -> Any:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
+    @field_validator(
+        "groq_input_usd_per_mtok",
+        "groq_output_usd_per_mtok",
+        "deepgram_usd_per_audio_hour",
+        mode="before",
+    )
+    @classmethod
+    def _blank_price_is_unknown(cls, value: Any) -> Any:
         if isinstance(value, str) and not value.strip():
             return None
         return value

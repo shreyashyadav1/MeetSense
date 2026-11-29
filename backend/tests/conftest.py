@@ -21,6 +21,10 @@ import pytest
 import redis
 import uvicorn
 from fastapi.testclient import TestClient
+from opentelemetry import trace
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
 from app.core.config import Settings, normalize_database_url, settings
 from tests.fakes import FakeDeepgram, FakeGroq, ScriptedSource
@@ -87,6 +91,23 @@ async def live_server(unused_tcp_port: int) -> AsyncIterator[str]:
         await task
 
 
+# --- Tracing -----------------------------------------------------------------------
+
+# Installed before any test imports app.main, so configure_tracing() leaves
+# the provider alone and the app's lifespan never shuts it down.
+_span_exporter = InMemorySpanExporter()
+_tracer_provider = TracerProvider()
+_tracer_provider.add_span_processor(SimpleSpanProcessor(_span_exporter))
+trace.set_tracer_provider(_tracer_provider)
+
+
+@pytest.fixture
+def spans() -> InMemorySpanExporter:
+    """Finished spans of this test: call spans.get_finished_spans()."""
+    _span_exporter.clear()
+    return _span_exporter
+
+
 # --- PostgreSQL ------------------------------------------------------------------
 
 
@@ -115,7 +136,10 @@ async def _truncate(url: str) -> None:
     connection = await asyncpg.connect(asyncpg_dsn(url), timeout=3)
     try:
         if await connection.fetchval("SELECT to_regclass('public.meetings')"):
-            await connection.execute("TRUNCATE meetings, transcript_segments, meeting_insights")
+            # CASCADE also empties tables that reference meetings (usage_events).
+            await connection.execute(
+                "TRUNCATE meetings, transcript_segments, meeting_insights CASCADE"
+            )
     finally:
         await connection.close()
 

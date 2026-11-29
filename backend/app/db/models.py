@@ -73,3 +73,23 @@ class MeetingInsightsORM(Base):
     generated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
     meeting: Mapped[MeetingORM] = relationship(back_populates="insights", lazy="raise")
+
+
+class UsageEventORM(Base):
+    """Append-only ledger of billed provider calls; totals are summed when read."""
+
+    __tablename__ = "usage_events"
+
+    id: Mapped[str] = mapped_column(String, primary_key=True)
+    meeting_id: Mapped[str] = mapped_column(
+        String, ForeignKey("meetings.id", ondelete="CASCADE"), index=True
+    )
+    kind: Mapped[str] = mapped_column(String(20))  # "transcription" | "insights"
+    provider: Mapped[str] = mapped_column(String(50))
+    model: Mapped[str] = mapped_column(String(100))
+    audio_seconds: Mapped[float] = mapped_column(Float)
+    input_tokens: Mapped[int] = mapped_column(Integer)
+    output_tokens: Mapped[int] = mapped_column(Integer)
+    # Null when the provider's price is not configured.
+    cost_usd: Mapped[float | None] = mapped_column(Float)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))

@@ -21,9 +21,10 @@ logger = logging.getLogger(__name__)
 
 # No encoding/sample_rate/channels: Deepgram detects them from the WebM or Ogg
 # container that MediaRecorder produces.
+MODEL = "nova-2"
 LISTEN_URL = (
     "wss://api.deepgram.com/v1/listen"
-    "?model=nova-2"
+    f"?model={MODEL}"
     "&language=en-US"
     "&punctuate=true"
     "&interim_results=true"
@@ -79,6 +80,10 @@ class DeepgramStreamer:
     KeepAlive is sent every ``KEEPALIVE_INTERVAL_SECONDS``. ``finish()`` sends
     CloseStream; Deepgram then returns the remaining final results and closes
     the socket, which ends ``results()``.
+
+    ``audio_seconds`` is the duration Deepgram reports in its closing
+    ``Metadata`` message (what it bills). If the stream ends without one, it
+    falls back to the time the connection was open, an upper bound.
     """
 
     def __init__(
@@ -98,6 +103,22 @@ class DeepgramStreamer:
         self._last_sent = 0.0
         self._finishing = False
         self._failure: str | None = None
+        self._reported_seconds: float | None = None
+        self._opened_at: float | None = None
+        self._closed_at: float | None = None
+
+    @property
+    def audio_seconds(self) -> float:
+        if self._reported_seconds is not None:
+            return self._reported_seconds
+        if self._opened_at is None:
+            return 0.0
+        return (self._closed_at or time.monotonic()) - self._opened_at
+
+    @property
+    def audio_seconds_reported(self) -> bool:
+        """Whether ``audio_seconds`` came from Deepgram rather than the connection time."""
+        return self._reported_seconds is not None
 
     async def connect(self) -> None:
         if not self._api_key:
@@ -118,7 +139,7 @@ class DeepgramStreamer:
                 f"could not connect to Deepgram ({type(error).__name__})"
             ) from error
         self._ws = ws
-        self._last_sent = time.monotonic()
+        self._last_sent = self._opened_at = time.monotonic()
         self._tasks = [
             asyncio.create_task(self._receive_loop(ws), name="deepgram-receive"),
             asyncio.create_task(self._keepalive_loop(ws), name="deepgram-keepalive"),
@@ -150,6 +171,8 @@ class DeepgramStreamer:
 
     async def aclose(self) -> None:
         self._finishing = True
+        if self._opened_at is not None and self._closed_at is None:
+            self._closed_at = time.monotonic()
         for task in self._tasks:
             task.cancel()
         for task in self._tasks:
@@ -169,6 +192,10 @@ class DeepgramStreamer:
                 result = parse_result(message)
                 if result is not None:
                     self._results.put_nowait(result)
+                elif message.get("type") == "Metadata":
+                    duration = message.get("duration")
+                    if isinstance(duration, int | float) and duration >= 0:
+                        self._reported_seconds = float(duration)
                 elif message.get("type") == "Error":
                     logger.warning("Deepgram reported an error: %s", message)
             if not self._finishing:

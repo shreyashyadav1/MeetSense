@@ -24,7 +24,13 @@ GROQ_REQUEST = httpx.Request("POST", "https://api.groq.com/openai/v1/chat/comple
 
 
 class FakeGroq:
-    """Stands in for ``groq.AsyncGroq``: returns queued replies, records requests."""
+    """Stands in for ``groq.AsyncGroq``: returns queued replies, records requests.
+
+    Every reply reports ``PROMPT_TOKENS`` and ``COMPLETION_TOKENS`` of usage.
+    """
+
+    PROMPT_TOKENS: ClassVar[int] = 1_000
+    COMPLETION_TOKENS: ClassVar[int] = 200
 
     instances: ClassVar[list[FakeGroq]] = []
     replies: ClassVar[list[str | Exception]] = []
@@ -51,14 +57,12 @@ class FakeGroq:
         if isinstance(reply, Exception):
             raise reply
         message = SimpleNamespace(content=reply)
-        # A deterministic chars/4 stand-in for token counts (real usage isn't
-        # inspected by ai_service, only by the eval harness's own tests).
-        prompt_chars = sum(len(m.get("content", "")) for m in request.get("messages", []))
         usage = SimpleNamespace(
-            prompt_tokens=prompt_chars // 4,
-            completion_tokens=len(reply) // 4 if isinstance(reply, str) else 0,
+            prompt_tokens=FakeGroq.PROMPT_TOKENS, completion_tokens=FakeGroq.COMPLETION_TOKENS
         )
-        return SimpleNamespace(choices=[SimpleNamespace(message=message)], usage=usage)
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=message)], usage=usage, model=request["model"]
+        )
 
     async def close(self) -> None:
         self.closed = True
@@ -121,7 +125,13 @@ class ScriptedSource:
 
 
 class FakeDeepgram:
-    """Stands in for ``DeepgramStreamer``: each audio frame yields one final result."""
+    """Stands in for ``DeepgramStreamer``: each audio frame yields one interim result.
+
+    Each frame counts as ``SECONDS_PER_FRAME`` of billed audio.
+    """
+
+    SECONDS_PER_FRAME: ClassVar[float] = 1.5
+    audio_seconds_reported = True
 
     instances: ClassVar[list[FakeDeepgram]] = []
     fail_connect: ClassVar[bool] = False
@@ -137,6 +147,10 @@ class FakeDeepgram:
     def reset(cls, *, fail_connect: bool = False) -> None:
         cls.instances.clear()
         cls.fail_connect = fail_connect
+
+    @property
+    def audio_seconds(self) -> float:
+        return len(self.audio) * FakeDeepgram.SECONDS_PER_FRAME
 
     async def connect(self) -> None:
         if FakeDeepgram.fail_connect:

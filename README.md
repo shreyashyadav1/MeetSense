@@ -73,6 +73,7 @@ flowchart TB
 4. **Relay.** When Redis is reachable, the session also publishes on `meeting:{id}:segments` and delivers what other backend instances publish there. Without Redis, fan-out stays in process.
 5. **Summarize on demand.** `POST /api/meetings/{id}/summarize` sends the stored transcript to Groq in JSON mode, validates the reply and saves it. Later calls return the saved insights unless `?force=true` (the Regenerate button).
 6. **Export.** `POST /api/meetings/{id}/action-items/github-issues` files the action items chosen by index as issues in one GitHub repository, reusing any issue an earlier export already filed for the same item. Setup and error codes: [docs/GITHUB_EXPORT.md](docs/GITHUB_EXPORT.md).
+7. **Trace and meter.** Every request, live transcription stream and Groq completion gets an OpenTelemetry span (OTLP export is opt-in with `TRACING_ENABLED`; a caller's `traceparent` is continued and the trace id comes back in `X-Trace-Id`). Each billed provider call is appended to a usage ledger, and `GET /api/meetings/{id}/usage` returns audio seconds, tokens and an estimated cost per meeting-hour from configurable prices. Details: [docs/TRACING.md](docs/TRACING.md).
 
 PostgreSQL is reached through SQLAlchemy 2.0 async with asyncpg, and its schema is managed by Alembic migrations that the backend applies on startup. Without `DATABASE_URL`, or while PostgreSQL is unreachable (by default), an in-memory store serves requests.
 
@@ -81,6 +82,7 @@ PostgreSQL is reached through SQLAlchemy 2.0 async with asyncpg, and its schema 
 | `meetings` | `id`, `title`, `status` (`active` or `ended`), `started_at` (indexed), `ended_at` |
 | `transcript_segments` | `id`, `meeting_id`, `sequence`, `speaker`, `text`, `timestamp` (seconds since the meeting started), `confidence`, `is_final`; unique on (`meeting_id`, `sequence`) |
 | `meeting_insights` | one row per meeting: `summary`, `action_items`, `decisions`, `questions_raised` (JSON lists), `follow_up_email`, `generated_at`; replaced on regenerate |
+| `usage_events` | append-only ledger of billed provider calls: `meeting_id`, `kind` (`transcription` or `insights`), `provider`, `model`, `audio_seconds`, `input_tokens`, `output_tokens`, `cost_usd` (null when unpriced) |
 
 ## Streaming protocol (v2)
 
@@ -378,10 +380,10 @@ Interactive OpenAPI docs are served at `/docs`. Errors are JSON with a readable 
 
 | Suite | Tests | Run |
 | --- | --- | --- |
-| Backend, pytest | 203: 194 unit tests plus 9 integration tests against PostgreSQL and Redis (all pass in CI, 2026-11-29) | `cd backend && pip install -r requirements-dev.txt && pytest` |
+| Backend, pytest | 223: 213 unit tests plus 10 integration tests against PostgreSQL and Redis (all pass in CI, 2026-11-29) | `cd backend && pip install -r requirements-dev.txt && pytest` |
 | Frontend, Vitest | 99, in 15 files (CI, 2026-11-29) | `cd frontend && npm ci && npm test` |
 
-The backend suite covers the WebSocket protocol (in process and against a live uvicorn server), source ownership, flush and reconnect behavior, bounded queues and slow-consumer eviction, store failover and recovery, migrations, the cross-instance Redis relay, the Deepgram streamer against a local fake server, insight generation, the GitHub export against a fake GitHub API (duplicates, retries after a failure, other meetings' issues) and the eval scoring. It never calls Deepgram, Groq or GitHub. The frontend suite covers the protocol parser, the socket client's backoff, retry budget, heartbeat and stop handshake (with a fake WebSocket), microphone capture (with fake media devices), transcript ordering, and the pages.
+The backend suite covers the WebSocket protocol (in process and against a live uvicorn server), source ownership, flush and reconnect behavior, bounded queues and slow-consumer eviction, store failover and recovery, migrations, the cross-instance Redis relay, the Deepgram streamer against a local fake server, insight generation, the GitHub export against a fake GitHub API (duplicates, retries after a failure, other meetings' issues), request and provider-call spans, the usage ledger and its cost arithmetic, and the eval scoring. It never calls Deepgram, Groq or GitHub. The frontend suite covers the protocol parser, the socket client's backoff, retry budget, heartbeat and stop handshake (with a fake WebSocket), microphone capture (with fake media devices), transcript ordering, and the pages.
 
 Integration tests are skipped when the servers in `TEST_DATABASE_URL` and `TEST_REDIS_URL` aren't reachable. To run them locally:
 
@@ -409,7 +411,7 @@ backend/
 frontend/src/
   services/         REST client, WebSocket client, protocol parser, microphone, health monitor
   hooks/ pages/ components/
-docs/               GitHub export guide, screenshots
+docs/               GitHub export and tracing guides, screenshots
 loadtest/           WebSocket load generator and recorded results
 docker-compose.yml  postgres, redis, backend, frontend
 ```
@@ -425,7 +427,7 @@ docker-compose.yml  postgres, redis, backend, frontend
 - **Slow viewers are cut off, not caught up.** A socket whose queue fills with finals is closed with `slow_consumer` and reconnects at the live position, so the lines it missed are only on the details page until segments are replayed on connect. The cap counts messages rather than bytes, and a client whose socket accepts no data at all never receives the error frame; it sees the connection drop and reconnects anyway.
 - **Transcription scope.** English only (`en-US`), the nova-2 model is fixed, and diarized speakers are labeled *Speaker N*. Demo mode doesn't transcribe the microphone.
 - **Insights.** Generated only on request, not at meeting end; very long transcripts lose their middle to the prompt budget.
-- **Measurement gaps.** The load test ran in mock mode on one laptop, and Deepgram mode and concurrent insight generation are unmeasured. The insights eval's lexical matcher undercounts paraphrased answers, and word error rate has not been measured, because no licensed recording with a reference transcript ships with the repository.
+- **Measurement gaps.** The load test ran in mock mode on one laptop, and Deepgram mode and concurrent insight generation are unmeasured. The insights eval's lexical matcher undercounts paraphrased answers, and word error rate has not been measured, because no licensed recording with a reference transcript ships with the repository. The usage ledger and cost-per-meeting-hour endpoint are tested against stubbed providers only; no real Deepgram stream has been metered yet.
 
 ## License
 

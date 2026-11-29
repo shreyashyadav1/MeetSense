@@ -11,3 +11,7 @@ asyncpg==0.31.0
 alembic==1.20.0
 redis==8.1.0
 slowapi==0.1.10
+# Tracing (app/core/tracing.py)
+opentelemetry-api==1.45.0
+opentelemetry-sdk==1.45.0
+opentelemetry-exporter-otlp-proto-grpc==1.45.0

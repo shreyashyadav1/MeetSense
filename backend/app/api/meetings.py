@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import logging
+from datetime import UTC, datetime
 from typing import Annotated
 from weakref import WeakValueDictionary
 
@@ -17,7 +18,9 @@ from app.models.schemas import (
     ExportedIssue,
     Meeting,
     MeetingInsights,
+    MeetingUsage,
     TranscriptSegment,
+    UsageEvent,
 )
 from app.services import github_export
 from app.services.ai_service import (
@@ -143,9 +146,10 @@ async def summarize_meeting(
             raise HTTPException(
                 status.HTTP_400_BAD_REQUEST, detail="No transcript available to summarize."
             )
+        usage: list[UsageEvent] = []
         try:
             insights = await generate_insights(
-                meeting_id=meeting_id, meeting_title=meeting.title, segments=segments
+                meeting_id=meeting_id, meeting_title=meeting.title, segments=segments, usage=usage
             )
         except AINotConfiguredError:
             raise HTTPException(
@@ -158,7 +162,18 @@ async def summarize_meeting(
                 status.HTTP_502_BAD_GATEWAY,
                 detail="The AI service could not generate insights. Please try again.",
             ) from None
+        finally:
+            await _store_usage(usage)
         return await meeting_store.save_insights(insights)
+
+
+async def _store_usage(events: list[UsageEvent]) -> None:
+    """Record billed calls; a failure to record must not fail the request."""
+    for event in events:
+        try:
+            await meeting_store.add_usage(event)
+        except Exception:
+            logger.exception("Could not record usage for meeting %s", event.meeting_id)
 
 
 @router.get(
@@ -239,3 +254,19 @@ async def export_action_items(
         repository=settings.github_repository,
         issues=[ExportedIssue(**vars(issue)) for issue in issues],
     )
+
+
+@router.get(
+    "/meetings/{meeting_id}/usage",
+    response_model=MeetingUsage,
+    summary="Provider usage and estimated cost of a meeting",
+)
+async def get_usage(meeting_id: str) -> MeetingUsage:
+    """Deepgram audio streamed and Groq tokens used, with estimated cost per meeting-hour.
+
+    Costs are estimates from the configured prices; calls without a price are
+    counted as unpriced and left out of the totals.
+    """
+    meeting = await _get_meeting_or_404(meeting_id)
+    events = await meeting_store.get_usage(meeting_id)
+    return MeetingUsage.from_events(meeting, events, now=datetime.now(UTC))
