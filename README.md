@@ -380,10 +380,10 @@ Interactive OpenAPI docs are served at `/docs`. Errors are JSON with a readable 
 
 | Suite | Tests | Run |
 | --- | --- | --- |
-| Backend, pytest | 203: 194 unit tests plus 9 integration tests against PostgreSQL and Redis (all pass in CI, 2026-11-29) | `cd backend && pip install -r requirements-dev.txt && pytest` |
+| Backend, pytest | 223: 213 unit tests plus 10 integration tests against PostgreSQL and Redis (all pass in CI, 2026-11-29) | `cd backend && pip install -r requirements-dev.txt && pytest` |
 | Frontend, Vitest | 99, in 15 files (CI, 2026-11-29) | `cd frontend && npm ci && npm test` |
 
-The backend suite covers the WebSocket protocol (in process and against a live uvicorn server), source ownership, flush and reconnect behavior, bounded queues and slow-consumer eviction, store failover and recovery, migrations, the cross-instance Redis relay, the Deepgram streamer against a local fake server, insight generation, the GitHub export against a fake GitHub API (duplicates, retries after a failure, other meetings' issues) and the eval scoring. It never calls Deepgram, Groq or GitHub. The frontend suite covers the protocol parser, the socket client's backoff, retry budget, heartbeat and stop handshake (with a fake WebSocket), microphone capture (with fake media devices), transcript ordering, and the pages.
+The backend suite covers the WebSocket protocol (in process and against a live uvicorn server), source ownership, flush and reconnect behavior, bounded queues and slow-consumer eviction, store failover and recovery, migrations, the cross-instance Redis relay, the Deepgram streamer against a local fake server, insight generation, the GitHub export against a fake GitHub API (duplicates, retries after a failure, other meetings' issues), request and provider-call spans, the usage ledger and its cost arithmetic, and the eval scoring. It never calls Deepgram, Groq or GitHub. The frontend suite covers the protocol parser, the socket client's backoff, retry budget, heartbeat and stop handshake (with a fake WebSocket), microphone capture (with fake media devices), transcript ordering, and the pages.
 
 Integration tests are skipped when the servers in `TEST_DATABASE_URL` and `TEST_REDIS_URL` aren't reachable. To run them locally:
 
