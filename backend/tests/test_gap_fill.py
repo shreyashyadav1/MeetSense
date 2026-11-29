@@ -8,8 +8,14 @@ be, by the time message N goes out.
 
 from __future__ import annotations
 
+import asyncio
 import json
+from typing import Any
 
+import pytest
+
+from app.api import websocket as websocket_api
+from app.core.config import settings
 from app.models.schemas import TranscriptSegment
 from app.services.meeting_store import MeetingStore
 from app.services.smart_meeting_store import SmartMeetingStore
@@ -113,3 +119,147 @@ async def test_a_viewer_cut_off_as_a_slow_consumer_can_fetch_exactly_what_it_mis
     assert await queued_finals(viewer) == []  # its backlog was discarded
     missed = await store.get_segments(meeting.id, after_sequence=received[-1])
     assert [s.sequence for s in missed] == list(range(6, 41))
+
+
+# --- `connected` and the join ----------------------------------------------------------
+
+
+class GatedStore(MeetingStore):
+    """In-memory store whose writes wait for ``gate``, like a slow PostgreSQL commit."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+        self.gate.set()
+
+    async def add_segment(self, segment: TranscriptSegment) -> TranscriptSegment:
+        await self.gate.wait()
+        return await super().add_segment(segment)
+
+
+class FakeSocket:
+    """Enough of a Starlette WebSocket for StreamConnection; records what it is sent."""
+
+    def __init__(self) -> None:
+        self.headers: dict[str, str] = {}
+        self.client = None
+        self.sent: list[dict[str, Any]] = []
+        self.connected = asyncio.Event()
+        self._gone = asyncio.Event()
+
+    async def send_text(self, text: str) -> None:
+        message = json.loads(text)
+        self.sent.append(message)
+        if message.get("status") == "connected":
+            self.connected.set()
+
+    async def close(self, code: int = 1000) -> None:
+        self._gone.set()
+
+    async def receive(self) -> dict[str, Any]:
+        await self._gone.wait()
+        return {"type": "websocket.disconnect"}
+
+    def hang_up(self) -> None:
+        self._gone.set()
+
+
+async def ticks(count: int = 20) -> None:
+    """Let every ready task run a few steps."""
+    for _ in range(count):
+        await asyncio.sleep(0)
+
+
+@pytest.fixture
+def viewer_setup(
+    scripted_source: type[ScriptedSource], monkeypatch: pytest.MonkeyPatch
+) -> type[ScriptedSource]:
+    """Deepgram mode, so a joining viewer starts no source of its own."""
+    monkeypatch.setattr(settings, "mock_transcription", False)
+    return scripted_source
+
+
+async def test_connected_is_sent_only_once_the_socket_has_joined(
+    viewer_setup: type[ScriptedSource], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = SmartMeetingStore()
+    meeting = await store.create_meeting("Join first")
+    hub = TranscriptionHub(store, instance_id="instance-a")
+    monkeypatch.setattr(websocket_api, "transcription_hub", hub)
+    redis_answered = asyncio.Event()
+
+    async def slow_redis_check() -> bool:  # REDIS_URL is set and its PING takes a moment
+        await redis_answered.wait()
+        return False
+
+    monkeypatch.setattr(websocket_api, "_redis_available", slow_redis_check)
+    owner = Subscriber("owner")
+    session = await hub.join(meeting, owner)
+    viewer_setup.reset(final("Last line."), auto_release=False, complete=True)
+    await session.start_source(owner, "mock")
+
+    socket = FakeSocket()
+    connection = websocket_api.StreamConnection(
+        socket,  # type: ignore[arg-type]
+        meeting,
+        "10.0.0.1",
+    )
+    run = asyncio.create_task(connection.run())
+    try:
+        await ticks()
+        assert socket.sent == []  # not even `connected` before the join
+        # The last line is spoken and stored, and the source ends, while the viewer waits.
+        viewer_setup.instances[-1].released.set()
+        await ticks()
+        redis_answered.set()
+        await asyncio.wait_for(socket.connected.wait(), 1)
+        # The fetch the client sends on `connected` finds that line.
+        fetched = await store.get_segments(meeting.id, after_sequence=0)
+        assert [s.sequence for s in fetched] == [1]
+    finally:
+        socket.hang_up()
+        await asyncio.wait_for(run, 2)
+        await hub.shutdown()
+
+
+async def test_connected_waits_for_a_final_that_is_still_being_stored(
+    viewer_setup: type[ScriptedSource], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    memory = GatedStore()
+    store = SmartMeetingStore(fallback=memory)
+    meeting = await store.create_meeting("Slow write")
+    hub = TranscriptionHub(store, instance_id="instance-a")
+    monkeypatch.setattr(websocket_api, "transcription_hub", hub)
+
+    async def no_redis() -> bool:
+        return False
+
+    monkeypatch.setattr(websocket_api, "_redis_available", no_redis)
+    owner = Subscriber("owner")
+    session = await hub.join(meeting, owner)
+    viewer_setup.reset(final("Last line."), auto_release=False, complete=True)
+    await session.start_source(owner, "mock")
+    memory.gate.clear()
+    viewer_setup.instances[-1].released.set()
+    await ticks()
+    assert await queued_finals(owner) == [1]  # sent before the viewer joined; not stored yet
+
+    socket = FakeSocket()
+    connection = websocket_api.StreamConnection(
+        socket,  # type: ignore[arg-type]
+        meeting,
+        "10.0.0.1",
+    )
+    run = asyncio.create_task(connection.run())
+    try:
+        await ticks()
+        assert socket.sent == []  # joined, but a fetch now would miss final 1
+        memory.gate.set()
+        await asyncio.wait_for(socket.connected.wait(), 1)
+        assert [s.sequence for s in await store.get_segments(meeting.id)] == [1]
+        await ticks()
+        assert [m.get("status") for m in socket.sent] == ["connected", "stream_complete"]
+    finally:
+        socket.hang_up()
+        await asyncio.wait_for(run, 2)
+        await hub.shutdown()

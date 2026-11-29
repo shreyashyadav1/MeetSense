@@ -172,6 +172,9 @@ class MeetingSession:
         self._pump: asyncio.Task[None] | None = None
         self._last_sequence = 0
         self._sequence_loaded = False
+        # Set while no final is between being sent and being stored (see wait_stored).
+        self._stored = asyncio.Event()
+        self._stored.set()
         self._redis: Redis | None = None
         self._pubsub: PubSub | None = None
         self._relay: asyncio.Task[None] | None = None
@@ -188,6 +191,14 @@ class MeetingSession:
     @property
     def is_idle(self) -> bool:
         return not self._subscribers and self._owner is None
+
+    async def wait_stored(self) -> None:
+        """Return once every final sent so far is stored, or its write has failed.
+
+        A socket that joins while a final is between the two misses it live, and could
+        miss it in a fetch of the stored transcript too; waiting closes that window.
+        """
+        await self._stored.wait()
 
     # --- Transcription source --------------------------------------------------
 
@@ -359,14 +370,21 @@ class MeetingSession:
             confidence=result.confidence,
             is_final=result.is_final,
         )
-        await self.publish(TranscriptMessage.from_segment(segment))
         if segment.is_final:
-            try:
-                await self._hub.store.add_segment(segment)
-            except Exception:
-                logger.exception(
-                    "Could not store segment %d of meeting %s", segment.sequence, self.meeting.id
-                )
+            self._stored.clear()
+        try:
+            await self.publish(TranscriptMessage.from_segment(segment))
+            if segment.is_final:
+                try:
+                    await self._hub.store.add_segment(segment)
+                except Exception:
+                    logger.exception(
+                        "Could not store segment %d of meeting %s",
+                        segment.sequence,
+                        self.meeting.id,
+                    )
+        finally:
+            self._stored.set()
 
     # --- Fan-out -----------------------------------------------------------------
 
