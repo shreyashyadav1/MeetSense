@@ -109,9 +109,22 @@ async def end_meeting(meeting_id: str) -> Meeting:
     response_model=list[TranscriptSegment],
     summary="Get the stored transcript, in order",
 )
-async def get_transcript(meeting_id: str) -> list[TranscriptSegment]:
+async def get_transcript(
+    meeting_id: str,
+    after_sequence: Annotated[
+        int,
+        Query(
+            ge=0,
+            description=(
+                "Only segments numbered above this; a live client sends the last sequence "
+                "it holds to fetch the finals it missed."
+            ),
+        ),
+    ] = 0,
+) -> list[TranscriptSegment]:
+    """Final segments in sequence order, all of them or those after ``after_sequence``."""
     await _get_meeting_or_404(meeting_id)
-    return await meeting_store.get_segments(meeting_id)
+    return await meeting_store.get_segments(meeting_id, after_sequence=after_sequence)
 
 
 @router.post(

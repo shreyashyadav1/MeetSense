@@ -205,8 +205,12 @@ class SmartMeetingStore:
     async def add_segment(self, segment: TranscriptSegment) -> TranscriptSegment:
         return await self._run(lambda store: store.add_segment(segment))
 
-    async def get_segments(self, meeting_id: str) -> list[TranscriptSegment]:
-        return await self._run(lambda store: store.get_segments(meeting_id))
+    async def get_segments(
+        self, meeting_id: str, *, after_sequence: int = 0
+    ) -> list[TranscriptSegment]:
+        return await self._run(
+            lambda store: store.get_segments(meeting_id, after_sequence=after_sequence)
+        )
 
     async def get_last_sequence(self, meeting_id: str) -> int:
         return await self._run(lambda store: store.get_last_sequence(meeting_id))
