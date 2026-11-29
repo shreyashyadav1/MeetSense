@@ -432,10 +432,10 @@ export class MeetingSocket {
         if (this.gapFillAgain || this.knownThrough > this.settledThrough) this.fillGaps(this.gapFillAgain);
       },
       () => {
+        // A fetch aborted by disconnect() rejects too; it is no longer this client's business.
         if (this.gapFillRequest !== request) return;
         this.gapFillRequest = null;
-        if (this.gapFillAgain) this.gapFillFailures = 0;
-        this.gapFillAgain = false;
+        // A fresh fill asked for meanwhile has reset the budget already, so the retry serves it.
         if (this.gapFillFailures >= GAP_FILL_RETRY_DELAYS_MS.length) {
           this.update({ gapFill: 'failed' });
           return;

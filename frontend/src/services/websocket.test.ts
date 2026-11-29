@@ -48,13 +48,15 @@ interface ManualLoader {
   readonly last: PendingFetch;
 }
 
-function manualLoader(): ManualLoader {
+/** Rejects a fetch when it is aborted, as axios does, unless told to ignore the abort. */
+function manualLoader({ honorAbort = true }: { honorAbort?: boolean } = {}): ManualLoader {
   const fetches: PendingFetch[] = [];
   return {
     fetches,
     load: (after, signal) =>
       new Promise((resolve, reject) => {
         fetches.push({ after, signal, resolve, reject });
+        if (honorAbort) signal.addEventListener('abort', () => reject(new Error('canceled')));
       }),
     get last() {
       const fetch = fetches.at(-1);
@@ -693,8 +695,8 @@ describe('MeetingSocket gap fill', () => {
     expect(socket.getSnapshot().streamComplete).toBe(true);
   });
 
-  it('aborts a fetch in flight on disconnect and ignores its answer', async () => {
-    const loader = manualLoader();
+  it('aborts a fetch in flight on disconnect and ignores its answer, even if it comes anyway', async () => {
+    const loader = manualLoader({ honorAbort: false });
     const socket = connect(loader.load);
     FakeWebSocket.latest.accept();
     const fetch = loader.last;
@@ -705,5 +707,153 @@ describe('MeetingSocket gap fill', () => {
     await settle();
 
     expect(socket.getSnapshot()).toMatchObject({ status: 'idle', segments: [], gapFill: 'idle' });
+  });
+
+  it('ignores the rejection of a fetch it aborted on disconnect, scheduling no retry', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    FakeWebSocket.latest.accept();
+
+    socket.disconnect(); // the fetch is aborted, so it rejects
+    await vi.advanceTimersByTimeAsync(60_000);
+
+    expect(loader.fetches).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+    expect(socket.getSnapshot().gapFill).toBe('idle');
+  });
+
+  it('never retries a fetch once it has disconnected', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    FakeWebSocket.latest.accept();
+    loader.last.reject(new Error('Network Error'));
+    await settle(); // a retry is scheduled
+
+    socket.disconnect();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(loader.fetches).toHaveLength(1);
+  });
+
+  it('waits for a scheduled retry instead of fetching again in the meantime', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    const ws = FakeWebSocket.latest;
+    ws.accept();
+    loader.last.reject(new Error('Network Error'));
+    await settle();
+
+    ws.receive(transcriptFrame({ sequence: 3 })); // a gap, while the retry waits
+    expect(loader.fetches).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(GAP_FILL_RETRY_DELAYS_MS[0]);
+    expect(loader.fetches.map((f) => f.after)).toEqual([0, 0]);
+    loader.last.resolve(stored(1, 2, 3));
+    await settle();
+
+    expect(sequences(socket)).toEqual([1, 2, 3]);
+    expect(loader.fetches).toHaveLength(2);
+  });
+
+  it('looks again when a new session starts while a fetch is in flight', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    FakeWebSocket.latest.accept(); // fetch 1, after 0
+
+    dropAndWait(RECONNECT_DELAYS_MS[0]);
+    FakeWebSocket.latest.accept(); // fetch 1 is still in flight
+    expect(loader.fetches).toHaveLength(1);
+    loader.fetches[0].resolve([]); // read before the lines below were stored
+    await settle();
+
+    // Nothing hints at a gap, but the new session may have missed lines: fetch again.
+    expect(loader.fetches.map((f) => f.after)).toEqual([0, 0]);
+    loader.last.resolve(stored(1, 2));
+    await settle();
+    expect(sequences(socket)).toEqual([1, 2]);
+  });
+
+  /** Fails the current fetch and every retry until the gap fill gives up. */
+  async function failEveryAttempt(loader: ManualLoader): Promise<void> {
+    for (const delayMs of GAP_FILL_RETRY_DELAYS_MS) {
+      loader.last.reject(new Error('Network Error'));
+      await settle();
+      await vi.advanceTimersByTimeAsync(delayMs);
+    }
+    loader.last.reject(new Error('Network Error'));
+    await settle();
+  }
+
+  it('gives a new session a new retry budget after the last one ran out', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    FakeWebSocket.latest.accept();
+    await failEveryAttempt(loader);
+    expect(socket.getSnapshot().gapFill).toBe('failed');
+    const firstBudget = 1 + GAP_FILL_RETRY_DELAYS_MS.length;
+    expect(loader.fetches).toHaveLength(firstBudget);
+
+    dropAndWait(RECONNECT_DELAYS_MS[0]);
+    FakeWebSocket.latest.accept();
+    loader.last.reject(new Error('Network Error'));
+    await settle();
+
+    expect(socket.getSnapshot().gapFill).toBe('filling'); // retrying, not given up
+    await vi.advanceTimersByTimeAsync(GAP_FILL_RETRY_DELAYS_MS[0]);
+    expect(loader.fetches).toHaveLength(firstBudget + 2);
+  });
+
+  it('starts a new retry budget when a new session begins during a failing fetch', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    FakeWebSocket.latest.accept();
+    for (const delayMs of GAP_FILL_RETRY_DELAYS_MS) {
+      loader.last.reject(new Error('Network Error'));
+      await settle();
+      await vi.advanceTimersByTimeAsync(delayMs);
+    }
+    // The last retry is in flight when the socket reconnects.
+    dropAndWait(RECONNECT_DELAYS_MS[0]);
+    FakeWebSocket.latest.accept();
+    expect(loader.fetches).toHaveLength(1 + GAP_FILL_RETRY_DELAYS_MS.length);
+
+    loader.last.reject(new Error('Network Error'));
+    await settle();
+    expect(socket.getSnapshot().gapFill).toBe('filling');
+    await vi.advanceTimersByTimeAsync(GAP_FILL_RETRY_DELAYS_MS[0]);
+    expect(loader.fetches).toHaveLength(2 + GAP_FILL_RETRY_DELAYS_MS.length);
+  });
+
+  it('checks for missed lines when the user stops while the socket is down', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    FakeWebSocket.latest.accept();
+    loader.last.resolve([]);
+    await settle();
+    FakeWebSocket.latest.receive(transcriptFrame({ sequence: 1 }));
+
+    FakeWebSocket.latest.serverClose(1006);
+    await socket.stop(); // ending the meeting while reconnecting
+    expect(socket.getSnapshot().status).toBe('stopped');
+    expect(loader.fetches.map((f) => f.after)).toEqual([0, 1]);
+    loader.last.resolve(stored(2));
+    await settle();
+
+    expect(sequences(socket)).toEqual([1, 2]);
+  });
+
+  it('checks for missed lines when the server ends the session normally', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    FakeWebSocket.latest.accept();
+    loader.last.resolve([]);
+    await settle();
+    FakeWebSocket.latest.receive(transcriptFrame({ sequence: 1 }));
+
+    FakeWebSocket.latest.serverClose(1000);
+    expect(socket.getSnapshot().status).toBe('stopped');
+    expect(loader.fetches.map((f) => f.after)).toEqual([0, 1]);
+    loader.last.resolve(stored(2));
+    await settle();
+
+    expect(sequences(socket)).toEqual([1, 2]);
   });
 });
