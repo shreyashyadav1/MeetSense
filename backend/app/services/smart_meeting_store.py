@@ -205,8 +205,29 @@ class SmartMeetingStore:
     async def add_segment(self, segment: TranscriptSegment) -> TranscriptSegment:
         return await self._run(lambda store: store.add_segment(segment))
 
-    async def get_segments(self, meeting_id: str) -> list[TranscriptSegment]:
-        return await self._run(lambda store: store.get_segments(meeting_id))
+    async def get_segments(
+        self, meeting_id: str, *, after_sequence: int = 0
+    ) -> list[TranscriptSegment]:
+        return await self._run(
+            lambda store: store.get_segments(meeting_id, after_sequence=after_sequence)
+        )
+
+    async def get_transcript(
+        self, meeting_id: str, *, after_sequence: int = 0
+    ) -> list[TranscriptSegment] | None:
+        """The meeting's segments numbered above ``after_sequence``; None if it doesn't exist.
+
+        One backend answers both questions. Asked separately, a breaker opening in between
+        could pair PostgreSQL's meeting with the memory fallback's transcript, which lacks
+        its lines, and a live client would take that answer as complete.
+        """
+
+        async def read(store: MeetingStoreBackend) -> list[TranscriptSegment] | None:
+            if await store.get_meeting(meeting_id) is None:
+                return None
+            return await store.get_segments(meeting_id, after_sequence=after_sequence)
+
+        return await self._run(read)
 
     async def get_last_sequence(self, meeting_id: str) -> int:
         return await self._run(lambda store: store.get_last_sequence(meeting_id))

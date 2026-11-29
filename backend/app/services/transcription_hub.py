@@ -171,7 +171,12 @@ class MeetingSession:
         self._source_mode: TranscriptionMode | None = None
         self._pump: asyncio.Task[None] | None = None
         self._last_sequence = 0
+        # Highest final actually stored; a failed write leaves it below _last_sequence.
+        self._stored_through = 0
         self._sequence_loaded = False
+        # Set while no final is between being sent and being stored (see wait_stored).
+        self._stored = asyncio.Event()
+        self._stored.set()
         self._redis: Redis | None = None
         self._pubsub: PubSub | None = None
         self._relay: asyncio.Task[None] | None = None
@@ -188,6 +193,23 @@ class MeetingSession:
     @property
     def is_idle(self) -> bool:
         return not self._subscribers and self._owner is None
+
+    @property
+    def last_number_unstored(self) -> bool:
+        """The last final was sent, numbered, but its write failed, so the store lacks it."""
+        return self._last_sequence > self._stored_through
+
+    @property
+    def last_sequence(self) -> int:
+        return self._last_sequence
+
+    async def wait_stored(self) -> None:
+        """Return once every final sent so far is stored, or its write has failed.
+
+        A socket that joins while a final is between the two misses it live, and could
+        miss it in a fetch of the stored transcript too; waiting closes that window.
+        """
+        await self._stored.wait()
 
     # --- Transcription source --------------------------------------------------
 
@@ -209,7 +231,10 @@ class MeetingSession:
         self._owner = owner  # claim first, so concurrent callers back off
         try:
             if not self._sequence_loaded:
-                self._last_sequence = await self._hub.store.get_last_sequence(self.meeting.id)
+                stored = await self._hub.store.get_last_sequence(self.meeting.id)
+                # A number already sent with a final that failed to store is never reused.
+                self._last_sequence = max(stored, self._hub.take_unstored_number(self.meeting.id))
+                self._stored_through = stored
                 self._sequence_loaded = True
             source = await self._open_source(mode)
         except BaseException:
@@ -359,14 +384,23 @@ class MeetingSession:
             confidence=result.confidence,
             is_final=result.is_final,
         )
-        await self.publish(TranscriptMessage.from_segment(segment))
         if segment.is_final:
-            try:
-                await self._hub.store.add_segment(segment)
-            except Exception:
-                logger.exception(
-                    "Could not store segment %d of meeting %s", segment.sequence, self.meeting.id
-                )
+            self._stored.clear()
+        try:
+            await self.publish(TranscriptMessage.from_segment(segment))
+            if segment.is_final:
+                try:
+                    await self._hub.store.add_segment(segment)
+                except Exception:
+                    logger.exception(
+                        "Could not store segment %d of meeting %s",
+                        segment.sequence,
+                        self.meeting.id,
+                    )
+                else:
+                    self._stored_through = max(self._stored_through, segment.sequence)
+        finally:
+            self._stored.set()
 
     # --- Fan-out -----------------------------------------------------------------
 
@@ -456,6 +490,14 @@ class TranscriptionHub:
         self.store = store
         self.instance_id = instance_id or uuid.uuid4().hex
         self._sessions: dict[str, MeetingSession] = {}
+        # The last number sent for each meeting whose session ended before that final was
+        # stored. The next session numbers on from it rather than from the store, so clients
+        # that hold the number don't drop a different line as a duplicate of it.
+        self._unstored_numbers: dict[str, int] = {}
+
+    def take_unstored_number(self, meeting_id: str) -> int:
+        """The last number sent unstored for the meeting (0 if none), forgetting it."""
+        return self._unstored_numbers.pop(meeting_id, 0)
 
     def session(self, meeting_id: str) -> MeetingSession | None:
         return self._sessions.get(meeting_id)
@@ -481,6 +523,8 @@ class TranscriptionHub:
         if session.is_idle and self._sessions.get(session.meeting.id) is session:
             del self._sessions[session.meeting.id]
             await session.close()
+            if session.last_number_unstored:
+                self._unstored_numbers[session.meeting.id] = session.last_sequence
 
     async def shutdown(self) -> None:
         sessions = list(self._sessions.values())

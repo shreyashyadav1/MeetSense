@@ -39,6 +39,8 @@ router = APIRouter()
 
 # How long to wait for queued messages (and the close frame) to reach the client.
 SEND_DRAIN_TIMEOUT_SECONDS = 2.0
+# How long a joining socket waits for a final still being stored before it is sent `connected`.
+JOIN_STORE_WAIT_SECONDS = 2.0
 
 # Open sockets per client IP, for this process.
 _open_connections: Counter[str] = Counter()
@@ -138,10 +140,16 @@ class StreamConnection:
         self._audio_frames = 0
 
     async def run(self) -> None:
+        # The client fetches the stored transcript when `connected` arrives. So `connected`,
+        # queued first, is only sent once this socket has joined the session (every final
+        # from then on reaches it) and the finals sent before that are stored.
         self._subscriber.send(ConnectedMessage(mode=self._mode))
-        sender = asyncio.create_task(self._send_loop(), name=f"ws-send-{self._meeting.id}")
         redis = get_redis() if await _redis_available() else None
         session = await transcription_hub.join(self._meeting, self._subscriber, redis=redis)
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(JOIN_STORE_WAIT_SECONDS):
+                await session.wait_stored()
+        sender = asyncio.create_task(self._send_loop(), name=f"ws-send-{self._meeting.id}")
         try:
             try:
                 if self._mode == "mock":

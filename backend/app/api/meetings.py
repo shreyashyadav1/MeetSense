@@ -35,6 +35,9 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
+# transcript_segments.sequence is a 32-bit integer column.
+MAX_SEQUENCE = 2**31 - 1
+
 # One summarization at a time per meeting, so concurrent requests share one
 # model call. Entries disappear once no request holds the lock.
 _insight_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
@@ -109,9 +112,25 @@ async def end_meeting(meeting_id: str) -> Meeting:
     response_model=list[TranscriptSegment],
     summary="Get the stored transcript, in order",
 )
-async def get_transcript(meeting_id: str) -> list[TranscriptSegment]:
-    await _get_meeting_or_404(meeting_id)
-    return await meeting_store.get_segments(meeting_id)
+async def get_transcript(
+    meeting_id: str,
+    after_sequence: Annotated[
+        int,
+        Query(
+            ge=0,
+            le=MAX_SEQUENCE,
+            description=(
+                "Only segments numbered above this; a live client sends the last sequence "
+                "it holds to fetch the finals it missed."
+            ),
+        ),
+    ] = 0,
+) -> list[TranscriptSegment]:
+    """Final segments in sequence order, all of them or those after ``after_sequence``."""
+    segments = await meeting_store.get_transcript(meeting_id, after_sequence=after_sequence)
+    if segments is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"Meeting '{meeting_id}' not found.")
+    return segments
 
 
 @router.post(

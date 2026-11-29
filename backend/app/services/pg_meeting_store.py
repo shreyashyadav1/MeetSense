@@ -82,10 +82,15 @@ class PgMeetingStore:
             await session.commit()
         return segment
 
-    async def get_segments(self, meeting_id: str) -> list[TranscriptSegment]:
+    async def get_segments(
+        self, meeting_id: str, *, after_sequence: int = 0
+    ) -> list[TranscriptSegment]:
         query = (
             select(TranscriptSegmentORM)
-            .where(TranscriptSegmentORM.meeting_id == meeting_id)
+            .where(
+                TranscriptSegmentORM.meeting_id == meeting_id,
+                TranscriptSegmentORM.sequence > after_sequence,
+            )
             .order_by(TranscriptSegmentORM.sequence)
         )
         async with self._session() as session:

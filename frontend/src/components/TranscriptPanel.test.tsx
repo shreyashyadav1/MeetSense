@@ -1,7 +1,7 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
-import type { TranscriptSegment } from '../types';
+import type { LiveSegment, TranscriptSegment } from '../types';
 import {
   assignSpeakerColors,
   SPEAKER_COLORS,
@@ -156,7 +156,8 @@ describe('TranscriptPanel live view', () => {
 
     // At the bottom: a new line keeps the newest text in view.
     height = 1100;
-    rerender(<TranscriptPanel variant="live" isLive segments={[...lines, segment('Bob')]} />);
+    const bob = segment('Bob');
+    rerender(<TranscriptPanel variant="live" isLive segments={[...lines, bob]} />);
     expect(scroller.scrollTop).toBe(700);
     expect(screen.queryByRole('button', { name: /jump to latest/i })).not.toBeInTheDocument();
 
@@ -166,9 +167,7 @@ describe('TranscriptPanel live view', () => {
     });
     fireEvent.scroll(scroller);
     height = 1200;
-    rerender(
-      <TranscriptPanel variant="live" isLive segments={[...lines, segment('Bob'), segment('Carol')]} />,
-    );
+    rerender(<TranscriptPanel variant="live" isLive segments={[...lines, bob, segment('Carol')]} />);
     expect(scroller.scrollTop).toBe(200);
 
     const jump = screen.getByRole('button', { name: /jump to latest/i });
@@ -177,6 +176,66 @@ describe('TranscriptPanel live view', () => {
     await userEvent.click(jump);
     expect(scroller.scrollTop).toBe(800);
     expect(screen.queryByRole('button', { name: /jump to latest/i })).not.toBeInTheDocument();
+  });
+
+  it('counts lines loaded below the last one seen as new, but not lines loaded above it', () => {
+    const seen = [segment('Alice'), segment('Bob')];
+    const { rerender } = render(<TranscriptPanel variant="live" isLive segments={seen} />);
+    const scroller = screen.getByRole('region', { name: 'Transcript' });
+    fakeScrollGeometry(scroller, () => 1000);
+    act(() => {
+      scroller.scrollTop = 0;
+    });
+    fireEvent.scroll(scroller);
+
+    // Lines from before the reader joined arrive above; one missed line and one live line below.
+    const earlier = [segment('Carol'), segment('Dan')].map((s) => ({ ...s, restored: true }));
+    const missed = { ...segment('Carol'), restored: true };
+    rerender(
+      <TranscriptPanel
+        variant="live"
+        isLive
+        segments={[...earlier, ...seen, missed, segment('Alice')]}
+      />,
+    );
+    expect(screen.getByRole('button', { name: /jump to latest/i })).toHaveTextContent('2 new lines');
+  });
+
+  it('announces live lines one by one and a batch loaded to fill a gap once, as a count', () => {
+    const live = (speaker: string, text: string, sequence: number): LiveSegment => ({
+      ...segment(speaker, text),
+      sequence,
+      is_final: true,
+    });
+    const first = live('Alice', 'Hello all.', 4);
+    const { rerender } = render(<TranscriptPanel variant="live" isLive segments={[first]} />);
+    const log = screen.getByRole('log');
+    expect(log).toHaveAttribute('aria-live', 'polite');
+
+    const restored = [1, 2, 3].map((n) => ({ ...live('Bob', `Earlier ${String(n)}.`, n), restored: true }));
+    rerender(
+      <TranscriptPanel
+        variant="live"
+        isLive
+        segments={[...restored, first]}
+        loadedEarlier={{ id: 1, lines: 3 }}
+      />,
+    );
+    expect(log).toHaveTextContent('3 earlier lines loaded');
+    expect(log).not.toHaveTextContent('Earlier 1.');
+    // The visible list holds every line but is not itself announced.
+    expect(screen.getByText('Earlier 1.').closest('[aria-live]')).toBeNull();
+
+    rerender(
+      <TranscriptPanel
+        variant="live"
+        isLive
+        segments={[...restored, first, live('Carol', 'Next point.', 5)]}
+        loadedEarlier={{ id: 1, lines: 3 }}
+      />,
+    );
+    expect(log).toHaveTextContent('Carol: Next point.');
+    expect(log.querySelectorAll('p')).toHaveLength(3); // the count, then Alice's and Carol's lines
   });
 
   it('announces final lines politely and keeps the line in progress out of the log', () => {

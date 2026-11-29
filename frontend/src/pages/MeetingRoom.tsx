@@ -254,6 +254,11 @@ const MeetingRoomView: React.FC<{ meetingId: string }> = ({ meetingId }) => {
               <StatusBadge status={connectionStatus} complete={stream.streamComplete} />
             </p>
             <StreamNotice stream={stream} meetingHref={`/meeting/${meetingId}`} />
+            {stream.gapFill === 'failed' && (
+              <p className="rail-note" role="status">
+                Some earlier lines couldn’t be loaded here. The meeting page has the full transcript.
+              </p>
+            )}
           </section>
 
           {speakers.length > 0 && (
@@ -339,6 +344,7 @@ const MeetingRoomView: React.FC<{ meetingId: string }> = ({ meetingId }) => {
             isLive={!sessionOver && !stream.streamComplete}
             listening={listening}
             emptyMessage={describeEmptyTranscript(mic, stream)}
+            loadedEarlier={stream.lastFill}
           />
         </div>
       </div>

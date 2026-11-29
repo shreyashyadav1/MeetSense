@@ -248,6 +248,8 @@ async def test_postgres_store_round_trip(postgres: str) -> None:
         await store.add_segment(_segment(meeting.id, 2, timestamp=0.5))
         await store.add_segment(_segment(meeting.id, 1, timestamp=9.0))
         assert [s.sequence for s in await store.get_segments(meeting.id)] == [1, 2]
+        assert [s.sequence for s in await store.get_segments(meeting.id, after_sequence=1)] == [2]
+        assert await store.get_segments(meeting.id, after_sequence=2) == []
         assert await store.get_last_sequence(meeting.id) == 2
         assert await store.get_last_sequence(created[1].id) == 0
 

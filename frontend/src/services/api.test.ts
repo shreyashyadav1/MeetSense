@@ -1,6 +1,6 @@
 import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { apiClient, summarizeMeeting } from './api';
+import { apiClient, getTranscript, summarizeMeeting } from './api';
 
 let requests: InternalAxiosRequestConfig[];
 const originalAdapter = apiClient.defaults.adapter;
@@ -28,5 +28,19 @@ describe('summarizeMeeting', () => {
   it('asks the server to regenerate with force=true', async () => {
     await summarizeMeeting('meeting-1', { force: true });
     expect(apiClient.getUri(requests[0])).toMatch(/\/api\/meetings\/meeting-1\/summarize\?force=true$/);
+  });
+});
+
+describe('getTranscript', () => {
+  it('fetches the whole stored transcript by default', async () => {
+    await getTranscript('meeting-1');
+    expect(apiClient.getUri(requests[0])).toMatch(/\/api\/meetings\/meeting-1\/transcript$/);
+  });
+
+  it('asks only for the finals after a sequence, and passes the abort signal on', async () => {
+    const controller = new AbortController();
+    await getTranscript('meeting-1', { afterSequence: 12, signal: controller.signal });
+    expect(apiClient.getUri(requests[0])).toMatch(/\/transcript\?after_sequence=12$/);
+    expect(requests[0].signal).toBe(controller.signal);
   });
 });

@@ -17,7 +17,7 @@ export interface TranscriptSegment {
   timestamp: number;
   confidence: number;
   is_final?: boolean;
-  /** Position in the meeting's live stream (present on WebSocket segments). */
+  /** Position in the meeting's transcript: 1, 2, 3, … per meeting, the same live and stored. */
   sequence?: number;
 }
 
@@ -46,6 +46,8 @@ export interface LiveSegment extends TranscriptSegment {
   /** Monotonic per meeting, including across reconnects. */
   sequence: number;
   is_final: boolean;
+  /** Loaded from the stored transcript to fill a gap, rather than received live. */
+  restored?: boolean;
 }
 
 export interface StreamError {

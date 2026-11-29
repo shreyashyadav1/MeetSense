@@ -30,8 +30,10 @@ class MeetingStoreBackend(Protocol):
 
     async def add_segment(self, segment: TranscriptSegment) -> TranscriptSegment: ...
 
-    async def get_segments(self, meeting_id: str) -> list[TranscriptSegment]:
-        """Segments ordered by sequence."""
+    async def get_segments(
+        self, meeting_id: str, *, after_sequence: int = 0
+    ) -> list[TranscriptSegment]:
+        """Segments numbered above ``after_sequence``, ordered by sequence."""
         ...
 
     async def get_last_sequence(self, meeting_id: str) -> int:
@@ -102,8 +104,13 @@ class MeetingStore:
         self._segments.setdefault(segment.meeting_id, []).append(segment)
         return segment
 
-    async def get_segments(self, meeting_id: str) -> list[TranscriptSegment]:
-        return sorted(self._segments.get(meeting_id, []), key=lambda s: s.sequence)
+    async def get_segments(
+        self, meeting_id: str, *, after_sequence: int = 0
+    ) -> list[TranscriptSegment]:
+        segments = self._segments.get(meeting_id, [])
+        return sorted(
+            (s for s in segments if s.sequence > after_sequence), key=lambda s: s.sequence
+        )
 
     async def get_last_sequence(self, meeting_id: str) -> int:
         return max((s.sequence for s in self._segments.get(meeting_id, [])), default=0)

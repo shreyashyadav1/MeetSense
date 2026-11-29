@@ -100,6 +100,26 @@ def test_transcript(client: TestClient) -> None:
     assert client.get("/api/meetings/nope/transcript").status_code == 404
 
 
+def test_transcript_after_a_sequence_returns_only_later_segments(client: TestClient) -> None:
+    meeting = create_meeting(client)
+    seed_transcript(client, meeting["id"], count=5)
+    url = f"/api/meetings/{meeting['id']}/transcript"
+
+    def sequences(after: int) -> list[int]:
+        response = client.get(url, params={"after_sequence": after})
+        assert response.status_code == 200, response.text
+        return [s["sequence"] for s in response.json()]
+
+    assert sequences(0) == [1, 2, 3, 4, 5]
+    assert sequences(2) == [3, 4, 5]
+    assert sequences(5) == []
+    assert sequences(99) == []
+    assert sequences(2**31 - 1) == []
+    for bad in (-1, 2**31):  # outside the 32-bit sequence column
+        assert client.get(url, params={"after_sequence": bad}).status_code == 422
+    assert client.get(url, params={"after_sequence": "two"}).status_code == 422
+
+
 # --- Insights --------------------------------------------------------------------
 
 

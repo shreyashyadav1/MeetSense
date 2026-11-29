@@ -1,4 +1,5 @@
 import { useEffect, useState, useSyncExternalStore } from 'react';
+import { getTranscript } from '../services/api';
 import { apiHealthMonitor } from '../services/apiHealth';
 import { MeetingSocket, meetingStreamUrl, type MeetingSocketSnapshot } from '../services/websocket';
 
@@ -11,16 +12,24 @@ export interface UseMeetingSocketResult extends MeetingSocketSnapshot {
   connect: () => void;
 }
 
+/** A stream client that fills transcript gaps from the meeting's stored transcript. */
+function createMeetingSocket(meetingId: string): MeetingSocket {
+  return new MeetingSocket(meetingStreamUrl(meetingId), {
+    loadFinals: (afterSequence, signal) => getTranscript(meetingId, { afterSequence, signal }),
+  });
+}
+
 /**
  * Live transcription stream for a meeting. Connects on mount, follows the
- * reconnect policy in MeetingSocket and disconnects on unmount.
+ * reconnect policy in MeetingSocket, fills gaps in the transcript from the
+ * stored one and disconnects on unmount.
  */
 export function useMeetingSocket(meetingId: string): UseMeetingSocketResult {
   const url = meetingStreamUrl(meetingId);
-  const [socket, setSocket] = useState(() => new MeetingSocket(url));
+  const [socket, setSocket] = useState(() => createMeetingSocket(meetingId));
   if (socket.url !== url) {
     // Switched meetings: start from a clean client rather than mixing transcripts.
-    setSocket(new MeetingSocket(url));
+    setSocket(createMeetingSocket(meetingId));
   }
 
   const snapshot = useSyncExternalStore(socket.subscribe, socket.getSnapshot);
