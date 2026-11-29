@@ -41,15 +41,76 @@ export function applySegment(state: TranscriptState, segment: LiveSegment): Tran
   };
 }
 
+const finiteOr = (value: unknown, fallback: number): number =>
+  typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+
 /**
- * A final segment from the stored transcript (REST), in the live stream's
- * shape, or null if it lacks what ordering needs.
+ * A final segment from the stored transcript (REST) in the live stream's
+ * shape, or null if it isn't one.
  */
-export function storedFinal(segment: TranscriptSegment): LiveSegment | null {
-  const { id, text, sequence } = segment as Partial<TranscriptSegment>;
+export function storedFinal(item: unknown): LiveSegment | null {
+  if (typeof item !== 'object' || item === null) return null;
+  const segment = item as Partial<Record<keyof TranscriptSegment, unknown>>;
+  const { id, text, sequence } = segment;
   if (typeof id !== 'string' || typeof text !== 'string') return null;
   if (typeof sequence !== 'number' || !Number.isInteger(sequence) || segment.is_final === false) {
     return null;
   }
-  return { ...segment, sequence, is_final: true };
+  return {
+    id,
+    meeting_id: typeof segment.meeting_id === 'string' ? segment.meeting_id : '',
+    speaker: typeof segment.speaker === 'string' ? segment.speaker : '',
+    text,
+    timestamp: finiteOr(segment.timestamp, 0),
+    confidence: finiteOr(segment.confidence, 0),
+    is_final: true,
+    sequence,
+  };
+}
+
+/**
+ * The finals in a stored-transcript response, in sequence order, or null if
+ * the response isn't a list of them (say, an HTML page or a null item), so the
+ * caller treats it as a failed fetch instead of settling on it.
+ */
+export function parseStoredFinals(response: unknown): LiveSegment[] | null {
+  if (!Array.isArray(response)) return null;
+  const finals: LiveSegment[] = [];
+  for (const item of response) {
+    const segment = storedFinal(item);
+    if (segment === null) return null;
+    finals.push(segment);
+  }
+  return finals.sort((a, b) => a.sequence - b.sequence);
+}
+
+/**
+ * Merges finals in sequence order (a batch from the stored transcript) into
+ * the transcript in one pass over both lists, dropping those it already has by
+ * sequence or id. An interim result is cleared if a merged final reaches its
+ * number, as in applySegment. Returns `state` itself when nothing is new.
+ */
+export function mergeFinals(state: TranscriptState, finals: readonly LiveSegment[]): TranscriptState {
+  const { segments, interim } = state;
+  const ids = new Set(segments.map((s) => s.id));
+  const merged: LiveSegment[] = [];
+  let highestAdded: number | null = null;
+  let index = 0;
+  for (const final of finals) {
+    while (index < segments.length && segments[index].sequence < final.sequence) {
+      merged.push(segments[index]);
+      index += 1;
+    }
+    const held = index < segments.length && segments[index].sequence === final.sequence;
+    if (held || merged.at(-1)?.sequence === final.sequence || ids.has(final.id)) continue;
+    merged.push(final);
+    ids.add(final.id);
+    highestAdded = final.sequence;
+  }
+  if (highestAdded === null) return state;
+  for (; index < segments.length; index += 1) merged.push(segments[index]);
+  return {
+    segments: merged,
+    interim: interim !== null && interim.sequence <= highestAdded ? null : interim,
+  };
 }

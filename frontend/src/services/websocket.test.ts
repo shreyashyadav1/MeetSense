@@ -856,4 +856,31 @@ describe('MeetingSocket gap fill', () => {
 
     expect(sequences(socket)).toEqual([1, 2]);
   });
+
+  it('treats a response that is not a list of finals as a failed fetch', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    const ws = FakeWebSocket.latest;
+    ws.accept();
+    loader.last.resolve([]);
+    await settle();
+    ws.receive(transcriptFrame({ sequence: 1 }));
+    ws.receive(transcriptFrame({ sequence: 4 }));
+
+    // A page from a misrouted proxy, then a list with a hole in it: neither settles anything.
+    loader.last.resolve('<!doctype html><html></html>' as unknown as TranscriptSegment[]);
+    await settle();
+    expect(socket.getSnapshot().gapFill).toBe('filling');
+    await vi.advanceTimersByTimeAsync(GAP_FILL_RETRY_DELAYS_MS[0]);
+    expect(loader.last.after).toBe(1);
+    loader.last.resolve([...stored(2), null] as unknown as TranscriptSegment[]);
+    await settle();
+    await vi.advanceTimersByTimeAsync(GAP_FILL_RETRY_DELAYS_MS[1]);
+    expect(loader.last.after).toBe(1);
+
+    loader.last.resolve(stored(2, 3));
+    await settle();
+    expect(sequences(socket)).toEqual([1, 2, 3, 4]);
+    expect(socket.getSnapshot().gapFill).toBe('idle');
+  });
 });

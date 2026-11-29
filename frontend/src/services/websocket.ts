@@ -8,7 +8,7 @@ import type {
   TranscriptionMode,
 } from '../types';
 import { parseServerMessage } from './protocol';
-import { applySegment, storedFinal, type TranscriptState } from './transcript';
+import { applySegment, mergeFinals, parseStoredFinals } from './transcript';
 
 /** Longest wait before each reconnect attempt; the list length is the retry budget. */
 export const RECONNECT_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000, 8_000, 16_000];
@@ -416,52 +416,56 @@ export class MeetingSocket {
     this.gapFillAgain = false;
     this.update({ gapFill: 'filling' });
 
-    let loaded: Promise<readonly TranscriptSegment[]>;
+    let loaded: Promise<unknown>;
     try {
       loaded = loadFinals(after, request.signal);
     } catch (error) {
       loaded = Promise.reject(error instanceof Error ? error : new Error(String(error)));
     }
-    loaded.then(
-      (stored) => {
-        if (this.gapFillRequest !== request) return;
-        this.gapFillRequest = null;
-        this.gapFillFailures = 0;
-        this.mergeStored(stored, Math.max(after, known));
-        this.update({ gapFill: 'idle' });
-        if (this.gapFillAgain || this.knownThrough > this.settledThrough) this.fillGaps(this.gapFillAgain);
-      },
-      () => {
-        // A fetch aborted by disconnect() rejects too; it is no longer this client's business.
-        if (this.gapFillRequest !== request) return;
-        this.gapFillRequest = null;
-        // A fresh fill asked for meanwhile has reset the budget already, so the retry serves it.
-        if (this.gapFillFailures >= GAP_FILL_RETRY_DELAYS_MS.length) {
-          this.update({ gapFill: 'failed' });
-          return;
-        }
-        const delayMs = jitteredDelay(GAP_FILL_RETRY_DELAYS_MS[this.gapFillFailures], this.random);
-        this.gapFillFailures += 1;
-        this.gapFillTimer = setTimeout(() => {
-          this.gapFillTimer = null;
-          this.startGapFill(loadFinals);
-        }, delayMs);
-      },
-    );
+    loaded
+      .then((response) => {
+        const finals = parseStoredFinals(response);
+        // Settling on a response that isn't a list of finals would skip lines for good.
+        if (finals === null) throw new Error('The stored transcript came back malformed.');
+        return finals;
+      })
+      .then(
+        (finals) => this.gapFillLoaded(request, finals, Math.max(after, known)),
+        () => this.gapFillFailed(request, loadFinals),
+      );
   }
 
-  /** Folds stored finals into the transcript, de-duplicated and ordered by sequence. */
-  private mergeStored(stored: readonly TranscriptSegment[], settled: number): void {
-    let state: TranscriptState = { segments: this.snapshot.segments, interim: this.snapshot.interim };
-    let highest = settled;
-    for (const item of Array.isArray(stored) ? stored : []) {
-      const segment = storedFinal(item);
-      if (!segment) continue;
-      state = applySegment(state, segment);
-      highest = Math.max(highest, segment.sequence);
+  private gapFillLoaded(request: AbortController, finals: readonly LiveSegment[], settled: number): void {
+    if (this.gapFillRequest !== request) return;
+    this.gapFillRequest = null;
+    this.gapFillFailures = 0;
+    this.mergeStored(finals, settled);
+    if (this.gapFillAgain || this.knownThrough > this.settledThrough) this.fillGaps(this.gapFillAgain);
+  }
+
+  private gapFillFailed(request: AbortController, loadFinals: FinalsLoader): void {
+    // A fetch aborted by disconnect() rejects too; it is no longer this client's business.
+    if (this.gapFillRequest !== request) return;
+    this.gapFillRequest = null;
+    // A fresh fill asked for meanwhile has reset the budget already, so the retry serves it.
+    if (this.gapFillFailures >= GAP_FILL_RETRY_DELAYS_MS.length) {
+      this.update({ gapFill: 'failed' });
+      return;
     }
-    this.update(state);
+    const delayMs = jitteredDelay(GAP_FILL_RETRY_DELAYS_MS[this.gapFillFailures], this.random);
+    this.gapFillFailures += 1;
+    this.gapFillTimer = setTimeout(() => {
+      this.gapFillTimer = null;
+      this.startGapFill(loadFinals);
+    }, delayMs);
+  }
+
+  /** Folds stored finals (in sequence order) into the transcript, without duplicates. */
+  private mergeStored(finals: readonly LiveSegment[], settled: number): void {
+    const { segments, interim } = this.snapshot;
+    this.update({ ...mergeFinals({ segments, interim }, finals), gapFill: 'idle' });
     // Anything up to the highest returned number that is still missing isn't stored at all.
+    const highest = Math.max(settled, finals.at(-1)?.sequence ?? settled);
     this.knownThrough = Math.max(this.knownThrough, highest);
     this.settle(highest);
   }
