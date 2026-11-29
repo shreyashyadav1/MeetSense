@@ -267,6 +267,55 @@ async def test_connected_waits_for_a_final_that_is_still_being_stored(
         await hub.shutdown()
 
 
+# --- Numbering after a failed write ---------------------------------------------------
+
+
+class FailingWrites(MeetingStore):
+    """In-memory store that fails to write the finals with the given texts."""
+
+    def __init__(self, *texts: str) -> None:
+        super().__init__()
+        self.failing = set(texts)
+
+    async def add_segment(self, segment: TranscriptSegment) -> TranscriptSegment:
+        if segment.text in self.failing:
+            raise RuntimeError("write failed")
+        return await super().add_segment(segment)
+
+
+async def test_a_number_sent_with_a_final_that_failed_to_store_is_never_reused(
+    scripted_source: type[ScriptedSource],
+) -> None:
+    store = SmartMeetingStore(fallback=FailingWrites("Two."))
+    meeting = await store.create_meeting("Numbering")
+    hub = TranscriptionHub(store, instance_id="instance-a")
+
+    first = Subscriber("first")
+    session = await hub.join(meeting, first)
+    scripted_source.reset(final("One."), final("Two."), complete=True)
+    await session.start_source(first, "mock")
+    await session.stop_source(first)
+    sent_first = await queued_finals(first)
+    await hub.leave(session, first)  # the last socket leaves, so the session ends
+
+    second = Subscriber("second")
+    session = await hub.join(meeting, second)
+    scripted_source.reset(final("Three."), complete=True)
+    await session.start_source(second, "mock")
+    await session.stop_source(second)
+    sent_second = await queued_finals(second)
+    await hub.leave(session, second)
+
+    # Final 2 reached clients but not the store; reusing 2 for "Three." would make every
+    # client that holds "Two." drop "Three." as a duplicate.
+    assert (sent_first, sent_second) == ([1, 2], [3])
+    assert scripted_source.instances[-1].start_index == 2  # the demo script skips both lines
+    stored = [(s.sequence, s.text) for s in await store.get_segments(meeting.id)]
+    assert stored == [(1, "One."), (3, "Three.")]
+    # Nothing is kept for a meeting whose finals were all stored.
+    assert hub.take_unstored_number(meeting.id) == 0
+
+
 # --- One store answers a transcript read ----------------------------------------------
 
 
