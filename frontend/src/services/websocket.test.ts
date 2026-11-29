@@ -202,6 +202,34 @@ describe('MeetingSocket reconnect policy', () => {
     expect(socket.getSnapshot()).toMatchObject({ status: 'connected', error: null, sessionId: 2 });
   });
 
+  it('reconnects after the server closes a socket that fell behind (slow_consumer, 1013)', () => {
+    const socket = connect();
+    FakeWebSocket.latest.accept();
+    FakeWebSocket.latest.receive(transcriptFrame({ sequence: 1 }));
+    FakeWebSocket.latest.receive({
+      type: 'error',
+      code: 'slow_consumer',
+      message: 'Your connection fell behind the live transcript.',
+      retryable: true,
+    });
+    FakeWebSocket.latest.serverClose(1013);
+
+    expect(socket.getSnapshot()).toMatchObject({
+      status: 'reconnecting',
+      sessionId: null,
+      error: { code: 'slow_consumer', message: 'Your connection fell behind the live transcript.' },
+      reconnect: { attempt: 1, delayMs: RECONNECT_DELAYS_MS[0] },
+    });
+    vi.advanceTimersByTime(RECONNECT_DELAYS_MS[0]);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+
+    // The new session continues from the live position; lines already shown stay.
+    FakeWebSocket.latest.accept();
+    FakeWebSocket.latest.receive(transcriptFrame({ sequence: 5 }));
+    expect(socket.getSnapshot()).toMatchObject({ status: 'connected', error: null, sessionId: 2 });
+    expect(socket.getSnapshot().segments.map((s) => s.sequence)).toEqual([1, 5]);
+  });
+
   it('treats a normal closure from the server as the end of the session', () => {
     const socket = connect();
     FakeWebSocket.latest.accept();

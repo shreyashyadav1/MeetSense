@@ -1,4 +1,5 @@
 import pytest
+from pydantic import ValidationError
 
 from app.core.config import DEFAULT_ALLOWED_ORIGINS, Settings, normalize_database_url
 
@@ -32,7 +33,13 @@ def test_explicit_ssl_parameter_wins_over_sslmode() -> None:
 
 
 def _settings(monkeypatch: pytest.MonkeyPatch, **env: str) -> Settings:
-    for key in ("DEEPGRAM_API_KEY", "MOCK_TRANSCRIPTION", "ALLOWED_ORIGINS", "DATABASE_URL"):
+    for key in (
+        "DEEPGRAM_API_KEY",
+        "MOCK_TRANSCRIPTION",
+        "ALLOWED_ORIGINS",
+        "DATABASE_URL",
+        "WS_MAX_QUEUED_MESSAGES",
+    ):
         monkeypatch.delenv(key, raising=False)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
@@ -42,6 +49,15 @@ def _settings(monkeypatch: pytest.MonkeyPatch, **env: str) -> Settings:
 def test_database_url_from_env_is_normalized(monkeypatch: pytest.MonkeyPatch) -> None:
     config = _settings(monkeypatch, DATABASE_URL="postgres://u:p@db/app")
     assert config.database_url == "postgresql+asyncpg://u:p@db/app"
+
+
+def test_per_socket_queue_bound_defaults_to_256_with_a_floor_of_16(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert _settings(monkeypatch).ws_max_queued_messages == 256
+    assert _settings(monkeypatch, WS_MAX_QUEUED_MESSAGES="64").ws_max_queued_messages == 64
+    with pytest.raises(ValidationError):
+        _settings(monkeypatch, WS_MAX_QUEUED_MESSAGES="8")
 
 
 def test_allowed_origins_are_comma_separated(monkeypatch: pytest.MonkeyPatch) -> None:

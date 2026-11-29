@@ -17,6 +17,7 @@ from starlette.websockets import WebSocketDisconnect
 
 from app.core.config import settings
 from app.services.mock_transcription import DIALOGUE
+from app.services.transcription_hub import transcription_hub
 from tests.fakes import FakeDeepgram, ScriptedSource, final, interim
 
 Message = dict[str, Any]
@@ -257,6 +258,32 @@ def test_sessions_are_time_limited(
             "session_time_limit", "This live session reached its time limit.", False
         )
         assert_closed(ws, 1008)
+
+
+def test_a_socket_that_falls_behind_is_closed_as_a_slow_consumer(
+    client: TestClient,
+    scripted_source: type[ScriptedSource],
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    # The scripted source publishes its whole script in one burst, before the
+    # socket's sender can run: 40 finals against a queue of 16.
+    monkeypatch.setattr(settings, "ws_max_queued_messages", 16)
+    scripted_source.reset(*(final(f"Line {n}.") for n in range(1, 41)))
+    meeting_id = create_meeting(client)
+    with caplog.at_level(logging.WARNING), client.websocket_connect(stream_url(meeting_id)) as ws:
+        assert ws.receive_json() == CONNECTED_MOCK
+        assert ws.receive_json() == error(
+            "slow_consumer", "Your connection fell behind the live transcript.", True
+        )
+        assert_closed(ws, 1013)
+        # The server lets go of the socket without waiting for the client.
+        wait_until(lambda: transcription_hub.session(meeting_id) is None)
+
+    assert "Evicted a slow consumer" in caplog.text
+    # The socket missed those lines; the meeting did not.
+    stored = client.get(f"/api/meetings/{meeting_id}/transcript").json()
+    assert [s["sequence"] for s in stored] == list(range(1, 41))
 
 
 # --- Deepgram mode (with a fake streamer) ---------------------------------------------

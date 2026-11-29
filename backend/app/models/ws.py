@@ -34,6 +34,7 @@ class ErrorCode(StrEnum):
     ORIGIN_NOT_ALLOWED = "origin_not_allowed"
     TOO_MANY_CONNECTIONS = "too_many_connections"
     SESSION_TIME_LIMIT = "session_time_limit"
+    SLOW_CONSUMER = "slow_consumer"
     TRANSCRIPTION_UNAVAILABLE = "transcription_unavailable"
     INTERNAL_ERROR = "internal_error"
 
@@ -56,6 +57,11 @@ ERROR_POLICIES: dict[ErrorCode, ErrorPolicy] = {
     ),
     ErrorCode.SESSION_TIME_LIMIT: ErrorPolicy(
         1008, False, "This live session reached its time limit."
+    ),
+    # 1013 (Try Again Later): the server sheds this one client for a temporary
+    # reason, and a fresh connection starts again at the live position.
+    ErrorCode.SLOW_CONSUMER: ErrorPolicy(
+        1013, True, "Your connection fell behind the live transcript."
     ),
     ErrorCode.TRANSCRIPTION_UNAVAILABLE: ErrorPolicy(
         1011, True, "Live transcription is temporarily unavailable."
