@@ -112,19 +112,22 @@ async def _serve(websocket: WebSocket, meeting_id: str, client_ip: str) -> None:
 class _Ending:
     """Why the receive loop stopped."""
 
-    reason: Literal["disconnected", "stop", "error"]
+    reason: Literal["disconnected", "stop", "error", "evicted"]
     error: ErrorCode | None = None
 
 
 _DISCONNECTED = _Ending("disconnected")
 _STOP = _Ending("stop")
+_EVICTED = _Ending("evicted")
 
 
 class StreamConnection:
     """One client socket: reads audio and control frames, writes session messages.
 
     Everything sent to the client goes through the subscriber queue and a single
-    sender task, so messages keep their order and never race on the socket.
+    sender task, so messages keep their order and never race on the socket. If
+    the client reads too slowly for its bounded queue, the subscriber evicts
+    itself and the connection ends after its ``slow_consumer`` error.
     """
 
     def __init__(self, websocket: WebSocket, meeting: Meeting, client_ip: str) -> None:
@@ -148,7 +151,17 @@ class StreamConnection:
                 logger.exception("Stream for meeting %s failed", self._meeting.id)
                 ending = _Ending("error", ErrorCode.INTERNAL_ERROR)
             await self._release_source(session, ending)
-            if ending.reason == "stop":
+            if self._subscriber.evicted:
+                # Its slow_consumer error and close frame are already queued.
+                logger.warning(
+                    "Evicted a slow consumer from meeting %s (%s): %d messages queued, "
+                    "%d superseded interim results dropped",
+                    self._meeting.id,
+                    self._subscriber.label,
+                    self._subscriber.max_queued,
+                    self._subscriber.dropped_interim,
+                )
+            elif ending.reason == "stop":
                 self._finish(StatusMessage(status="stopped"), close_code=1000)
             elif ending.error is not None:
                 error = ErrorMessage.for_code(ending.error)
@@ -177,19 +190,35 @@ class StreamConnection:
     async def _receive_loop(self, session: MeetingSession) -> _Ending:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + settings.session_max_seconds
-        while True:
-            try:
-                message = await asyncio.wait_for(self._ws.receive(), deadline - loop.time())
-            except TimeoutError:
-                logger.info(
-                    "Stream for meeting %s reached the session time limit", self._meeting.id
+        # Eviction happens wherever the session publishes; waiting for it here
+        # ends the connection even if the client never sends another frame.
+        evicted = asyncio.ensure_future(self._subscriber.wait_evicted())
+        receive: asyncio.Future[Message] | None = None
+        try:
+            while True:
+                receive = asyncio.ensure_future(self._ws.receive())
+                done, _ = await asyncio.wait(
+                    (receive, evicted),
+                    timeout=deadline - loop.time(),
+                    return_when=asyncio.FIRST_COMPLETED,
                 )
-                return _Ending("error", ErrorCode.SESSION_TIME_LIMIT)
-            # receive() reports a closed socket as a message; it does not raise.
-            if message["type"] == "websocket.disconnect":
-                return _DISCONNECTED
-            if (ending := await self._handle_frame(session, message)) is not None:
-                return ending
+                if receive not in done:
+                    if evicted in done:
+                        return _EVICTED
+                    logger.info(
+                        "Stream for meeting %s reached the session time limit", self._meeting.id
+                    )
+                    return _Ending("error", ErrorCode.SESSION_TIME_LIMIT)
+                message = receive.result()
+                # receive() reports a closed socket as a message; it does not raise.
+                if message["type"] == "websocket.disconnect":
+                    return _DISCONNECTED
+                if (ending := await self._handle_frame(session, message)) is not None:
+                    return ending
+        finally:
+            evicted.cancel()
+            if receive is not None:
+                receive.cancel()
 
     async def _handle_frame(self, session: MeetingSession, message: Message) -> _Ending | None:
         if (chunk := message.get("bytes")) is not None:

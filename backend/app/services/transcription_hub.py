@@ -5,7 +5,8 @@ only subscribe. A session runs at most one source at a time - the scripted mock,
 or a Deepgram stream opened by the first audio frame of the socket that owns it
 - numbers final segments with a per-meeting sequence, converts timestamps to
 seconds since the meeting started, stores final segments and fans every message
-out to all subscribers.
+out to all subscribers. Fan-out never waits for a socket: each subscriber has a
+bounded queue of its own (see ``Subscriber``).
 
 When Redis is available a session also relays its messages through
 ``meeting:{id}:segments``, so viewers connected to other backend instances see
@@ -20,8 +21,10 @@ import contextlib
 import json
 import logging
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from enum import StrEnum
 
 from opentelemetry.trace import Span, Status, StatusCode
 from redis.asyncio import Redis
@@ -52,24 +55,109 @@ class CloseRequest:
     code: int
 
 
-class Subscriber:
-    """Outbound queue of one WebSocket connection; drained by its sender task."""
+class MessageKind(StrEnum):
+    """What a subscriber whose queue is full may do with a message."""
 
-    def __init__(self, label: str) -> None:
+    # An interim result: dropped once a later transcript message supersedes it.
+    INTERIM = "interim"
+    # A final segment: never dropped.
+    FINAL = "final"
+    # Status, pong and error messages: never dropped.
+    CONTROL = "control"
+
+
+def message_kind(message: ServerMessage) -> MessageKind:
+    if isinstance(message, TranscriptMessage):
+        return MessageKind.FINAL if message.is_final else MessageKind.INTERIM
+    return MessageKind.CONTROL
+
+
+class Subscriber:
+    """Outbound queue of one WebSocket connection; drained by its sender task.
+
+    Queueing never blocks, and the queue holds at most ``max_queued`` messages.
+    When a message arrives at a full queue, the queued interim results that a
+    later transcript message supersedes are dropped. If that frees no room, the
+    subscriber is evicted as a slow consumer: its backlog is discarded, a
+    ``slow_consumer`` error and a close request take its place, and nothing
+    else is accepted. A socket therefore receives every final segment, in
+    sequence order, until it is told that it fell behind.
+    """
+
+    def __init__(self, label: str, *, max_queued: int | None = None) -> None:
         self.label = label
-        self._queue: asyncio.Queue[str | CloseRequest] = asyncio.Queue()
+        self.max_queued = settings.ws_max_queued_messages if max_queued is None else max_queued
+        self.dropped_interim = 0
+        self._queue: deque[tuple[str, MessageKind]] = deque()
+        # Sent once the queue is empty; nothing is accepted after it.
+        self._close: CloseRequest | None = None
+        self._ready = asyncio.Event()
+        self._evicted = asyncio.Event()
+
+    @property
+    def queued(self) -> int:
+        """Messages waiting to be sent, not counting a close request."""
+        return len(self._queue)
+
+    @property
+    def closing(self) -> bool:
+        """A close is queued, so nothing sent from now on reaches the socket."""
+        return self._close is not None
+
+    @property
+    def evicted(self) -> bool:
+        return self._evicted.is_set()
+
+    async def wait_evicted(self) -> None:
+        await self._evicted.wait()
 
     def send(self, message: ServerMessage) -> None:
-        self._queue.put_nowait(message.model_dump_json())
+        self.send_raw(message.model_dump_json(), message_kind(message))
 
-    def send_raw(self, payload: str) -> None:
-        self._queue.put_nowait(payload)
+    def send_raw(self, payload: str, kind: MessageKind = MessageKind.CONTROL) -> None:
+        if self._close is not None:
+            return
+        if len(self._queue) >= self.max_queued:
+            self._drop_superseded_interim(kind)
+            if len(self._queue) >= self.max_queued:
+                self._evict()
+                return
+        self._queue.append((payload, kind))
+        self._ready.set()
 
     def close(self, code: int) -> None:
-        self._queue.put_nowait(CloseRequest(code))
+        if self._close is None:
+            self._close = CloseRequest(code)
+            self._ready.set()
 
     async def next(self) -> str | CloseRequest:
-        return await self._queue.get()
+        while not self._queue:
+            if self._close is not None:
+                return self._close
+            self._ready.clear()
+            await self._ready.wait()
+        return self._queue.popleft()[0]
+
+    def _drop_superseded_interim(self, incoming: MessageKind) -> None:
+        # Newest to oldest: once a transcript message (interim or final) has
+        # been seen, every older interim result is superseded by it.
+        superseded = incoming is not MessageKind.CONTROL
+        kept: deque[tuple[str, MessageKind]] = deque()
+        for payload, kind in reversed(self._queue):
+            if kind is MessageKind.INTERIM and superseded:
+                self.dropped_interim += 1
+                continue
+            superseded = superseded or kind is not MessageKind.CONTROL
+            kept.appendleft((payload, kind))
+        self._queue = kept
+
+    def _evict(self) -> None:
+        error = ErrorMessage.for_code(ErrorCode.SLOW_CONSUMER)
+        self._queue.clear()
+        self._queue.append((error.model_dump_json(), MessageKind.CONTROL))
+        self._close = CloseRequest(error.close_code)
+        self._evicted.set()
+        self._ready.set()
 
 
 class MeetingSession:
@@ -181,7 +269,7 @@ class MeetingSession:
         """
         if self._owner is not owner or self._source_mode != "mock":
             return False
-        successor = next((s for s in self._subscribers if s is not owner), None)
+        successor = next((s for s in self._subscribers if s is not owner and not s.closing), None)
         if successor is None:
             return False
         self._owner = successor
@@ -283,11 +371,11 @@ class MeetingSession:
     # --- Fan-out -----------------------------------------------------------------
 
     async def publish(self, message: ServerMessage) -> None:
-        payload = message.model_dump_json()
-        self._deliver(payload)
+        payload, kind = message.model_dump_json(), message_kind(message)
+        self._deliver(payload, kind)
         if self._redis is None:
             return
-        envelope = json.dumps({"origin": self._hub.instance_id, "payload": payload})
+        envelope = json.dumps({"origin": self._hub.instance_id, "payload": payload, "kind": kind})
         try:
             await asyncio.wait_for(
                 self._redis.publish(self.channel, envelope), REDIS_TIMEOUT_SECONDS
@@ -300,9 +388,10 @@ class MeetingSession:
             )
             await self._stop_relay()
 
-    def _deliver(self, payload: str) -> None:
+    def _deliver(self, payload: str, kind: MessageKind) -> None:
+        # Never awaits: a subscriber that can't keep up drops or evicts itself.
         for subscriber in tuple(self._subscribers):
-            subscriber.send_raw(payload)
+            subscriber.send_raw(payload, kind)
 
     async def start_relay(self, redis: Redis) -> None:
         pubsub = redis.pubsub(ignore_subscribe_messages=True)
@@ -328,11 +417,13 @@ class MeetingSession:
                 try:
                     envelope = json.loads(message["data"])
                     origin, payload = envelope["origin"], envelope["payload"]
+                    # Without a kind, a message is never dropped.
+                    kind = MessageKind(envelope.get("kind", MessageKind.CONTROL))
                 except (ValueError, KeyError, TypeError):
                     logger.warning("Ignoring malformed message on %s", self.channel)
                     continue
                 if origin != self._hub.instance_id and isinstance(payload, str):
-                    self._deliver(payload)
+                    self._deliver(payload, kind)
         except asyncio.CancelledError:
             raise
         except Exception as error:

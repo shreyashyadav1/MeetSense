@@ -58,6 +58,14 @@ describe('parseServerMessage', () => {
     });
   });
 
+  it('parses slow_consumer as a retryable error', () => {
+    const message = 'Your connection fell behind the live transcript.';
+    expect(parse({ type: 'error', code: 'slow_consumer', message, retryable: true })).toEqual({
+      type: 'error',
+      error: { code: 'slow_consumer', message, retryable: true },
+    });
+  });
+
   it('rejects frames it does not understand', () => {
     expect(parseServerMessage('{not json')).toBeNull();
     expect(parseServerMessage(new ArrayBuffer(4))).toBeNull();
