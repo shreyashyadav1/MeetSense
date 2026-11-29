@@ -13,7 +13,9 @@ import json
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
 
+from app.api import meetings as meetings_api
 from app.api import websocket as websocket_api
 from app.core.config import settings
 from app.models.schemas import TranscriptSegment
@@ -263,3 +265,77 @@ async def test_connected_waits_for_a_final_that_is_still_being_stored(
         socket.hang_up()
         await asyncio.wait_for(run, 2)
         await hub.shutdown()
+
+
+# --- One store answers a transcript read ----------------------------------------------
+
+
+class FakeClock:
+    def __init__(self) -> None:
+        self.now = 1_000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class DroppingPrimary(MeetingStore):
+    """Stands in for PostgreSQL; can drop right after answering a meeting lookup."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.down = False
+        self.drop_after_lookup = False
+
+    def _check(self) -> None:
+        if self.down:
+            raise OSError("connection reset by peer")
+
+    async def get_meeting(self, meeting_id: str) -> Any:
+        self._check()
+        meeting = await super().get_meeting(meeting_id)
+        self.down = self.down or self.drop_after_lookup
+        return meeting
+
+    async def get_segments(
+        self, meeting_id: str, *, after_sequence: int = 0
+    ) -> list[TranscriptSegment]:
+        self._check()
+        return await super().get_segments(meeting_id, after_sequence=after_sequence)
+
+
+def stored_segment(meeting_id: str, sequence: int) -> TranscriptSegment:
+    return TranscriptSegment(
+        id=f"seg-{sequence}",
+        meeting_id=meeting_id,
+        sequence=sequence,
+        speaker="Alice",
+        text=f"Line {sequence}.",
+        timestamp=float(sequence),
+        confidence=0.9,
+    )
+
+
+def test_a_transcript_read_never_mixes_postgresql_and_the_memory_fallback(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    primary, memory, clock = DroppingPrimary(), MeetingStore(), FakeClock()
+    store = SmartMeetingStore(primary, memory, retry_base_seconds=2, clock=clock)
+    monkeypatch.setattr(meetings_api, "meeting_store", store)
+    meeting_id = client.post("/api/meetings", json={"title": "Outage"}).json()["id"]
+    for sequence in range(1, 6):
+        client.portal.call(store.add_segment, stored_segment(meeting_id, sequence))
+    # A blip earlier on left final 6 in memory only.
+    client.portal.call(memory.add_segment, stored_segment(meeting_id, 6))
+    url = f"/api/meetings/{meeting_id}/transcript"
+
+    # PostgreSQL drops between finding the meeting and reading its transcript. Answering
+    # the second half from memory would return [6], and a live client would take it as
+    # everything after 0, skipping 1-5 for good. Memory doesn't know the meeting: 404.
+    primary.drop_after_lookup = True
+    assert client.get(url, params={"after_sequence": 0}).status_code == 404
+
+    # The client retries; once PostgreSQL is back, the answer is whole.
+    primary.down = primary.drop_after_lookup = False
+    clock.now += 2
+    response = client.get(url, params={"after_sequence": 0})
+    assert [s["sequence"] for s in response.json()] == [1, 2, 3, 4, 5]

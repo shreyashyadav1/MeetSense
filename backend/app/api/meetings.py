@@ -127,8 +127,10 @@ async def get_transcript(
     ] = 0,
 ) -> list[TranscriptSegment]:
     """Final segments in sequence order, all of them or those after ``after_sequence``."""
-    await _get_meeting_or_404(meeting_id)
-    return await meeting_store.get_segments(meeting_id, after_sequence=after_sequence)
+    segments = await meeting_store.get_transcript(meeting_id, after_sequence=after_sequence)
+    if segments is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"Meeting '{meeting_id}' not found.")
+    return segments
 
 
 @router.post(
