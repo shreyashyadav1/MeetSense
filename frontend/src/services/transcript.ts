@@ -1,4 +1,4 @@
-import type { LiveSegment } from '../types';
+import type { LiveSegment, TranscriptSegment } from '../types';
 
 export interface TranscriptState {
   /** Final segments in sequence order. */
@@ -39,4 +39,17 @@ export function applySegment(state: TranscriptState, segment: LiveSegment): Tran
     segments: [...segments.slice(0, index), segment, ...segments.slice(index)],
     interim: interim !== null && interim.sequence <= segment.sequence ? null : interim,
   };
+}
+
+/**
+ * A final segment from the stored transcript (REST), in the live stream's
+ * shape, or null if it lacks what ordering needs.
+ */
+export function storedFinal(segment: TranscriptSegment): LiveSegment | null {
+  const { id, text, sequence } = segment as Partial<TranscriptSegment>;
+  if (typeof id !== 'string' || typeof text !== 'string') return null;
+  if (typeof sequence !== 'number' || !Number.isInteger(sequence) || segment.is_final === false) {
+    return null;
+  }
+  return { ...segment, sequence, is_final: true };
 }

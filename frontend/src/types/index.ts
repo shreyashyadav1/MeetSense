@@ -17,7 +17,7 @@ export interface TranscriptSegment {
   timestamp: number;
   confidence: number;
   is_final?: boolean;
-  /** Position in the meeting's live stream (present on WebSocket segments). */
+  /** Position in the meeting's transcript: 1, 2, 3, … per meeting, the same live and stored. */
   sequence?: number;
 }
 

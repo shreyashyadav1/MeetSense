@@ -4,10 +4,11 @@ import type {
   ConnectionStatus,
   LiveSegment,
   StreamError,
+  TranscriptSegment,
   TranscriptionMode,
 } from '../types';
 import { parseServerMessage } from './protocol';
-import { applySegment } from './transcript';
+import { applySegment, storedFinal, type TranscriptState } from './transcript';
 
 /** Longest wait before each reconnect attempt; the list length is the retry budget. */
 export const RECONNECT_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000, 8_000, 16_000];
@@ -24,6 +25,8 @@ export const STABLE_CONNECTION_MS = 10_000;
 export const HEARTBEAT_INTERVAL_MS = 15_000;
 /** How long to wait for the server's "stopped" before closing anyway. */
 export const STOP_TIMEOUT_MS = 5_000;
+/** Longest wait before each retry of a failed gap fill; the list length is its retry budget. */
+export const GAP_FILL_RETRY_DELAYS_MS: readonly number[] = [1_000, 2_000, 4_000];
 
 const NORMAL_CLOSURE = 1000;
 
@@ -40,6 +43,13 @@ export interface ReconnectInfo {
   delayMs: number;
 }
 
+/**
+ * Fetching the stored finals that the live stream didn't deliver. idle:
+ * nothing known to be missing · filling: a fetch is in flight or waiting to
+ * be retried · failed: the retries ran out; tried again on the next connection.
+ */
+export type GapFillStatus = 'idle' | 'filling' | 'failed';
+
 export interface MeetingSocketSnapshot {
   status: ConnectionStatus;
   /** Transcription source reported by the server; kept across reconnects. */
@@ -55,6 +65,8 @@ export interface MeetingSocketSnapshot {
   error: StreamError | null;
   /** Set while waiting to reconnect or while a reconnect attempt is in flight. */
   reconnect: ReconnectInfo | null;
+  /** Catching up on finals missed while disconnected (or before joining). */
+  gapFill: GapFillStatus;
 }
 
 const INITIAL_SNAPSHOT: MeetingSocketSnapshot = {
@@ -66,6 +78,7 @@ const INITIAL_SNAPSHOT: MeetingSocketSnapshot = {
   streamComplete: false,
   error: null,
   reconnect: null,
+  gapFill: 'idle',
 };
 
 export function meetingStreamUrl(meetingId: string, wsBaseUrl = apiConfig.wsBaseUrl): string {
@@ -80,7 +93,15 @@ export function jitteredDelay(baseMs: number, random: () => number = Math.random
   return Math.round(baseMs * (1 - RECONNECT_JITTER * random()));
 }
 
+/** Loads the stored final segments numbered above `afterSequence`, in sequence order. */
+export type FinalsLoader = (
+  afterSequence: number,
+  signal: AbortSignal,
+) => Promise<readonly TranscriptSegment[]>;
+
 export interface MeetingSocketOptions {
+  /** Fetches the finals the live stream missed. Without it, gaps stay unfilled. */
+  loadFinals?: FinalsLoader;
   /** Random numbers in [0, 1) for the reconnect jitter; Math.random by default. */
   random?: () => number;
 }
@@ -92,10 +113,19 @@ export interface MeetingSocketOptions {
  * exponential backoff, the stop handshake) and the transcript received so far. State is
  * exposed as immutable snapshots through subscribe/getSnapshot, so React can
  * read it with useSyncExternalStore.
+ *
+ * Gap fill: finals are numbered 1, 2, 3, … per meeting, and the server stores
+ * each one before it sends the next transcript message. So when a message
+ * reveals finals this client doesn't hold, they can be fetched from the stored
+ * transcript, and so can whatever was said while the socket was down: on
+ * every new session, when a final skips numbers or an interim result runs
+ * ahead of the transcript, and when the session ends, the client loads the
+ * stored finals after the ones it has settled and merges them by sequence.
  */
 export class MeetingSocket {
   readonly url: string;
   private readonly random: () => number;
+  private readonly loadFinals: FinalsLoader | undefined;
 
   private snapshot = INITIAL_SNAPSHOT;
   private readonly listeners = new Set<() => void>();
@@ -113,8 +143,19 @@ export class MeetingSocket {
   private stopTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(url: string, { random = Math.random }: MeetingSocketOptions = {}) {
+  /** Every final up to this number is held, or the stored transcript lacks it too. */
+  private settledThrough = 0;
+  /** Highest final known to exist: the latest final seen, or an interim result's number minus one. */
+  private knownThrough = 0;
+  private gapFillRequest: AbortController | null = null;
+  /** A new session or the end of one asked for a fill while a fetch was in flight. */
+  private gapFillAgain = false;
+  private gapFillFailures = 0;
+  private gapFillTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor(url: string, { loadFinals, random = Math.random }: MeetingSocketOptions = {}) {
     this.url = url;
+    this.loadFinals = loadFinals;
     this.random = random;
   }
 
@@ -167,10 +208,11 @@ export class MeetingSocket {
   /** Closes immediately without a stop handshake or reconnect (e.g. when leaving the page). */
   disconnect = (): void => {
     this.cancelReconnect();
+    this.cancelGapFill();
     this.clearStopTimer();
     this.stopping = false;
     this.releaseSocket();
-    this.update({ status: 'idle', sessionId: null, interim: null, reconnect: null });
+    this.update({ status: 'idle', sessionId: null, interim: null, reconnect: null, gapFill: 'idle' });
     this.resolveStopWaiters();
   };
 
@@ -221,8 +263,11 @@ export class MeetingSocket {
             error: null,
             reconnect: null,
           });
+          // Whatever was said before this session started is only in the stored transcript.
+          this.fillGaps(true);
         } else if (message.status === 'stream_complete') {
           this.update({ streamComplete: true, interim: null });
+          this.fillGaps(true);
         } else {
           // "stopped": the server has flushed everything in response to our stop.
           this.finishStop();
@@ -263,6 +308,7 @@ export class MeetingSocket {
     } else if (normalClosure) {
       // The server ended the session on purpose; nothing to recover.
       this.update({ status: 'stopped', sessionId: null, interim: null, reconnect: null });
+      this.fillGaps(true);
     } else {
       this.scheduleReconnect(null);
     }
@@ -301,6 +347,8 @@ export class MeetingSocket {
 
   private fail(error: StreamError): void {
     this.update({ status: 'failed', sessionId: null, interim: null, error, reconnect: null });
+    // The meeting may have ended while this client was away; its last lines are stored.
+    this.fillGaps(true);
   }
 
   private finishStop(): void {
@@ -309,6 +357,7 @@ export class MeetingSocket {
     this.releaseSocket();
     this.update({ status: 'stopped', sessionId: null, interim: null, reconnect: null });
     this.resolveStopWaiters();
+    this.fillGaps(true);
   }
 
   /** The connection has proven itself, so the retry budget starts over. */
@@ -324,6 +373,119 @@ export class MeetingSocket {
     const current = { segments: this.snapshot.segments, interim: this.snapshot.interim };
     const next = applySegment(current, segment);
     if (next !== current) this.update(next);
+
+    // An interim result previews the final that will take its number, so every
+    // final before that one has already been sent (and stored).
+    const known = segment.is_final ? segment.sequence : segment.sequence - 1;
+    this.knownThrough = Math.max(this.knownThrough, known);
+    this.settle(this.settledThrough);
+    if (this.knownThrough > this.settledThrough) this.fillGaps(false);
+  }
+
+  /**
+   * Asks for the stored finals after the settled part of the transcript.
+   * `fresh` (a new session, or the end of one) may find lines nothing has
+   * announced yet, so it always fetches and starts a new retry budget; a gap
+   * revealed by a live message waits for a fetch already under way, and isn't
+   * chased again once the retries have run out.
+   */
+  private fillGaps(fresh: boolean): void {
+    if (!this.loadFinals) return;
+    if (fresh) {
+      this.gapFillFailures = 0;
+    } else if (this.snapshot.gapFill === 'failed') {
+      return;
+    }
+    if (this.gapFillRequest) {
+      // What it returns is checked for gaps again; a fresh look needs a new fetch.
+      this.gapFillAgain ||= fresh;
+      return;
+    }
+    // A scheduled retry fetches with the latest settled point.
+    if (this.gapFillTimer !== null) return;
+    this.startGapFill(this.loadFinals);
+  }
+
+  private startGapFill(loadFinals: FinalsLoader): void {
+    const after = this.settledThrough;
+    // Every final up to `known` was stored before this client heard of it, so
+    // the response settles the transcript at least that far.
+    const known = this.knownThrough;
+    const request = new AbortController();
+    this.gapFillRequest = request;
+    this.gapFillAgain = false;
+    this.update({ gapFill: 'filling' });
+
+    let loaded: Promise<readonly TranscriptSegment[]>;
+    try {
+      loaded = loadFinals(after, request.signal);
+    } catch (error) {
+      loaded = Promise.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+    loaded.then(
+      (stored) => {
+        if (this.gapFillRequest !== request) return;
+        this.gapFillRequest = null;
+        this.gapFillFailures = 0;
+        this.mergeStored(stored, Math.max(after, known));
+        this.update({ gapFill: 'idle' });
+        if (this.gapFillAgain || this.knownThrough > this.settledThrough) this.fillGaps(this.gapFillAgain);
+      },
+      () => {
+        if (this.gapFillRequest !== request) return;
+        this.gapFillRequest = null;
+        if (this.gapFillAgain) this.gapFillFailures = 0;
+        this.gapFillAgain = false;
+        if (this.gapFillFailures >= GAP_FILL_RETRY_DELAYS_MS.length) {
+          this.update({ gapFill: 'failed' });
+          return;
+        }
+        const delayMs = jitteredDelay(GAP_FILL_RETRY_DELAYS_MS[this.gapFillFailures], this.random);
+        this.gapFillFailures += 1;
+        this.gapFillTimer = setTimeout(() => {
+          this.gapFillTimer = null;
+          this.startGapFill(loadFinals);
+        }, delayMs);
+      },
+    );
+  }
+
+  /** Folds stored finals into the transcript, de-duplicated and ordered by sequence. */
+  private mergeStored(stored: readonly TranscriptSegment[], settled: number): void {
+    let state: TranscriptState = { segments: this.snapshot.segments, interim: this.snapshot.interim };
+    let highest = settled;
+    for (const item of Array.isArray(stored) ? stored : []) {
+      const segment = storedFinal(item);
+      if (!segment) continue;
+      state = applySegment(state, segment);
+      highest = Math.max(highest, segment.sequence);
+    }
+    this.update(state);
+    // Anything up to the highest returned number that is still missing isn't stored at all.
+    this.knownThrough = Math.max(this.knownThrough, highest);
+    this.settle(highest);
+  }
+
+  /** Settles the transcript through `through`, then past any finals held right after it. */
+  private settle(through: number): void {
+    let settled = Math.max(this.settledThrough, through);
+    const { segments } = this.snapshot;
+    let index = segments.findIndex((s) => s.sequence > settled);
+    while (index >= 0 && index < segments.length && segments[index].sequence === settled + 1) {
+      settled += 1;
+      index += 1;
+    }
+    this.settledThrough = settled;
+  }
+
+  private cancelGapFill(): void {
+    this.gapFillRequest?.abort();
+    this.gapFillRequest = null;
+    this.gapFillAgain = false;
+    if (this.gapFillTimer !== null) {
+      clearTimeout(this.gapFillTimer);
+      this.gapFillTimer = null;
+    }
   }
 
   private send(message: ClientMessage): void {

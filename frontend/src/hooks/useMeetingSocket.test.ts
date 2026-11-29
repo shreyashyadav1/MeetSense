@@ -1,5 +1,6 @@
-import { act, renderHook } from '@testing-library/react';
+import { act, renderHook, waitFor } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { getTranscript } from '../services/api';
 import { apiHealthMonitor } from '../services/apiHealth';
 import { FakeWebSocket, transcriptFrame } from '../test/fakeWebSocket';
 import { useMeetingSocket } from './useMeetingSocket';
@@ -8,9 +9,14 @@ vi.mock('../services/apiHealth', () => ({
   apiHealthMonitor: { checkNow: vi.fn() },
 }));
 
+vi.mock('../services/api', () => ({
+  getTranscript: vi.fn(),
+}));
+
 beforeEach(() => {
   FakeWebSocket.install();
   vi.mocked(apiHealthMonitor.checkNow).mockClear();
+  vi.mocked(getTranscript).mockResolvedValue([]);
 });
 
 describe('useMeetingSocket', () => {
@@ -29,6 +35,31 @@ describe('useMeetingSocket', () => {
 
     unmount();
     expect(ws.closedByClient).toBe(1000);
+  });
+
+  it('fills gaps from the meeting’s stored transcript', async () => {
+    vi.mocked(getTranscript).mockResolvedValue([
+      {
+        id: 'seg-1',
+        meeting_id: 'meeting-1',
+        speaker: 'Alice',
+        text: 'Said before joining.',
+        timestamp: 0.5,
+        confidence: 0.9,
+        is_final: true,
+        sequence: 1,
+      },
+    ]);
+    const { result } = renderHook(() => useMeetingSocket('meeting-1'));
+    act(() => FakeWebSocket.latest.accept('mock'));
+
+    expect(getTranscript).toHaveBeenCalledWith('meeting-1', {
+      afterSequence: 0,
+      signal: expect.any(AbortSignal),
+    });
+    await waitFor(() => expect(result.current.gapFill).toBe('idle'));
+    act(() => FakeWebSocket.latest.receive(transcriptFrame({ sequence: 2, text: 'Said live.' })));
+    expect(result.current.segments.map((s) => s.text)).toEqual(['Said before joining.', 'Said live.']);
   });
 
   it('starts a fresh stream when the meeting changes', () => {

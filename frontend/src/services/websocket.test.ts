@@ -1,6 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FakeWebSocket, transcriptFrame } from '../test/fakeWebSocket';
+import type { TranscriptSegment } from '../types';
 import {
+  GAP_FILL_RETRY_DELAYS_MS,
   HEARTBEAT_INTERVAL_MS,
   MeetingSocket,
   RECONNECT_DELAYS_MS,
@@ -25,11 +27,60 @@ afterEach(() => {
 /** A random source that always draws 0, so every wait is its full base delay. */
 const NO_JITTER = () => 0;
 
-function connect(): MeetingSocket {
-  const socket = new MeetingSocket(STREAM_URL, { random: NO_JITTER });
+function connect(loadFinals?: ManualLoader['load']): MeetingSocket {
+  const socket = new MeetingSocket(STREAM_URL, { random: NO_JITTER, loadFinals });
   socket.connect();
   return socket;
 }
+
+interface PendingFetch {
+  after: number;
+  signal: AbortSignal;
+  resolve: (segments: readonly TranscriptSegment[]) => void;
+  reject: (error: Error) => void;
+}
+
+/** A gap-fill loader whose fetches the test answers by hand. */
+interface ManualLoader {
+  load: (after: number, signal: AbortSignal) => Promise<readonly TranscriptSegment[]>;
+  fetches: PendingFetch[];
+  /** The fetch made most recently. */
+  readonly last: PendingFetch;
+}
+
+function manualLoader(): ManualLoader {
+  const fetches: PendingFetch[] = [];
+  return {
+    fetches,
+    load: (after, signal) =>
+      new Promise((resolve, reject) => {
+        fetches.push({ after, signal, resolve, reject });
+      }),
+    get last() {
+      const fetch = fetches.at(-1);
+      if (!fetch) throw new Error('Nothing has been fetched');
+      return fetch;
+    },
+  };
+}
+
+/** Stored finals as the REST API returns them; same ids as transcriptFrame's. */
+const stored = (...sequences: number[]): TranscriptSegment[] =>
+  sequences.map((sequence) => ({
+    id: `segment-${String(sequence)}`,
+    meeting_id: 'meeting-1',
+    speaker: 'Speaker 1',
+    text: `Sentence ${String(sequence)}`,
+    timestamp: 1.5,
+    confidence: 0.9,
+    is_final: true,
+    sequence,
+  }));
+
+/** Lets a settled fetch's handlers run. */
+const settle = () => vi.advanceTimersByTimeAsync(0);
+
+const sequences = (socket: MeetingSocket) => socket.getSnapshot().segments.map((s) => s.sequence);
 
 /** Deterministic numbers in [0, 1) from a seed (mulberry32). */
 function seededRandom(seed: number): () => number {
@@ -219,9 +270,12 @@ describe('MeetingSocket reconnect policy', () => {
     expect(socket.getSnapshot()).toMatchObject({ status: 'connected', error: null, sessionId: 2 });
   });
 
-  it('reconnects after the server closes a socket that fell behind (slow_consumer, 1013)', () => {
-    const socket = connect();
+  it('reconnects after the server closes a socket that fell behind (slow_consumer, 1013)', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
     FakeWebSocket.latest.accept();
+    loader.last.resolve([]);
+    await settle();
     FakeWebSocket.latest.receive(transcriptFrame({ sequence: 1 }));
     FakeWebSocket.latest.receive({
       type: 'error',
@@ -240,11 +294,16 @@ describe('MeetingSocket reconnect policy', () => {
     vi.advanceTimersByTime(RECONNECT_DELAYS_MS[0]);
     expect(FakeWebSocket.instances).toHaveLength(2);
 
-    // The new session continues from the live position; lines already shown stay.
+    // The new session continues from the live position, and the lines spoken
+    // in between come from the stored transcript.
     FakeWebSocket.latest.accept();
     FakeWebSocket.latest.receive(transcriptFrame({ sequence: 5 }));
     expect(socket.getSnapshot()).toMatchObject({ status: 'connected', error: null, sessionId: 2 });
-    expect(socket.getSnapshot().segments.map((s) => s.sequence)).toEqual([1, 5]);
+    expect(sequences(socket)).toEqual([1, 5]);
+    expect(loader.last.after).toBe(1);
+    loader.last.resolve(stored(2, 3, 4));
+    await settle();
+    expect(sequences(socket)).toEqual([1, 2, 3, 4, 5]);
   });
 
   it('treats a normal closure from the server as the end of the session', () => {
@@ -431,5 +490,220 @@ describe('MeetingSocket transcript', () => {
     ws.receive(transcriptFrame({ ...interim, sequence: 11, text: 'Hello wor' }));
     expect(socket.getSnapshot().interim).toBeNull();
     expect(socket.getSnapshot().segments.map((s) => s.text)).toEqual(['Hello world.']);
+  });
+});
+
+describe('MeetingSocket gap fill', () => {
+  it('loads the lines spoken before it joined', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    FakeWebSocket.latest.accept('mock');
+    expect(loader.fetches.map((f) => f.after)).toEqual([0]);
+    expect(socket.getSnapshot().gapFill).toBe('filling');
+
+    loader.last.resolve(stored(1, 2, 3));
+    await settle();
+    FakeWebSocket.latest.receive(transcriptFrame({ sequence: 4 }));
+
+    expect(sequences(socket)).toEqual([1, 2, 3, 4]);
+    expect(socket.getSnapshot().gapFill).toBe('idle');
+    expect(loader.fetches).toHaveLength(1);
+  });
+
+  it('fetches what was said while disconnected as soon as the next session starts', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    FakeWebSocket.latest.accept();
+    loader.last.resolve([]);
+    await settle();
+    FakeWebSocket.latest.receive(transcriptFrame({ sequence: 1 }));
+    FakeWebSocket.latest.receive(transcriptFrame({ sequence: 2 }));
+
+    dropAndWait(RECONNECT_DELAYS_MS[0]);
+    FakeWebSocket.latest.accept();
+    // Nobody has spoken since the reconnect, so only the fetch can tell what was missed.
+    expect(loader.last.after).toBe(2);
+    loader.last.resolve(stored(3, 4));
+    await settle();
+    FakeWebSocket.latest.receive(transcriptFrame({ sequence: 5 }));
+
+    expect(sequences(socket)).toEqual([1, 2, 3, 4, 5]);
+    expect(loader.fetches).toHaveLength(2);
+  });
+
+  it('fills a gap a live final reveals, keeping what arrives meanwhile, without duplicates', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    const ws = FakeWebSocket.latest;
+    ws.accept();
+    loader.last.resolve([]);
+    await settle();
+
+    ws.receive(transcriptFrame({ sequence: 1 }));
+    ws.receive(transcriptFrame({ sequence: 4 }));
+    expect(loader.fetches.map((f) => f.after)).toEqual([0, 1]);
+
+    // Live results keep coming while the fetch is in flight.
+    ws.receive(transcriptFrame({ sequence: 5 }));
+    ws.receive(transcriptFrame({ id: 'interim-meeting-1', sequence: 6, is_final: false, text: 'And' }));
+    expect(sequences(socket)).toEqual([1, 4, 5]);
+
+    loader.last.resolve(stored(2, 3, 4, 5));
+    await settle();
+    expect(sequences(socket)).toEqual([1, 2, 3, 4, 5]);
+    expect(socket.getSnapshot().interim?.text).toBe('And');
+    expect(socket.getSnapshot().gapFill).toBe('idle');
+
+    ws.receive(transcriptFrame({ sequence: 6 }));
+    expect(sequences(socket)).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(socket.getSnapshot().interim).toBeNull();
+    expect(loader.fetches).toHaveLength(2);
+  });
+
+  it('fills a gap an interim result reveals before its final arrives', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    const ws = FakeWebSocket.latest;
+    ws.accept();
+    loader.last.resolve([]);
+    await settle();
+
+    ws.receive(transcriptFrame({ sequence: 1 }));
+    // Interim 4 previews final 4, so finals 2 and 3 exist already.
+    ws.receive(transcriptFrame({ id: 'interim-meeting-1', sequence: 4, is_final: false, text: 'So' }));
+    expect(loader.last.after).toBe(1);
+    loader.last.resolve(stored(2, 3));
+    await settle();
+
+    expect(sequences(socket)).toEqual([1, 2, 3]);
+    expect(socket.getSnapshot().interim?.sequence).toBe(4);
+    expect(loader.fetches).toHaveLength(2);
+  });
+
+  it('fetches again when a gap opens while a fetch is in flight', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    FakeWebSocket.latest.accept();
+    FakeWebSocket.latest.receive(transcriptFrame({ sequence: 3 }));
+    expect(loader.fetches).toHaveLength(1); // waits for the fetch already under way
+
+    loader.last.resolve([]); // sent before final 3 was known
+    await settle();
+    expect(loader.fetches.map((f) => f.after)).toEqual([0, 0]);
+    loader.last.resolve(stored(1, 2, 3));
+    await settle();
+
+    expect(sequences(socket)).toEqual([1, 2, 3]);
+    expect(loader.fetches).toHaveLength(2);
+  });
+
+  it('does not chase finals that the stored transcript lacks too', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    const ws = FakeWebSocket.latest;
+    ws.accept();
+    loader.last.resolve([]);
+    await settle();
+
+    ws.receive(transcriptFrame({ sequence: 1 }));
+    ws.receive(transcriptFrame({ sequence: 5 }));
+    // 3 and 4 were never stored (the server logs such failures), and 5 isn't stored yet.
+    loader.last.resolve(stored(2));
+    await settle();
+    ws.receive(transcriptFrame({ sequence: 6 }));
+
+    expect(sequences(socket)).toEqual([1, 2, 5, 6]);
+    expect(loader.fetches).toHaveLength(2);
+  });
+
+  it('retries a failed fetch on a bounded budget, then reports it until the next session', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    FakeWebSocket.latest.accept();
+
+    for (const delayMs of GAP_FILL_RETRY_DELAYS_MS) {
+      loader.last.reject(new Error('Network Error'));
+      await settle();
+      expect(socket.getSnapshot().gapFill).toBe('filling');
+      const made = loader.fetches.length;
+      await vi.advanceTimersByTimeAsync(delayMs - 1);
+      expect(loader.fetches).toHaveLength(made);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(loader.fetches).toHaveLength(made + 1);
+    }
+    loader.last.reject(new Error('Network Error'));
+    await settle();
+    expect(socket.getSnapshot().gapFill).toBe('failed');
+    expect(loader.fetches).toHaveLength(1 + GAP_FILL_RETRY_DELAYS_MS.length);
+
+    // Gaps the live stream reveals now wait for the next session instead of hammering the API.
+    FakeWebSocket.latest.receive(transcriptFrame({ sequence: 1 }));
+    FakeWebSocket.latest.receive(transcriptFrame({ sequence: 5 }));
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(loader.fetches).toHaveLength(4);
+
+    dropAndWait(RECONNECT_DELAYS_MS[0]);
+    FakeWebSocket.latest.accept();
+    expect(loader.fetches).toHaveLength(5);
+    loader.last.resolve(stored(2, 3, 4));
+    await settle();
+    expect(socket.getSnapshot().gapFill).toBe('idle');
+    expect(sequences(socket)).toEqual([1, 2, 3, 4, 5]);
+  });
+
+  it('catches up on the last lines when the meeting ends while it is away', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    FakeWebSocket.latest.accept();
+    loader.last.resolve([]);
+    await settle();
+    FakeWebSocket.latest.receive(transcriptFrame({ sequence: 1 }));
+    FakeWebSocket.latest.receive(transcriptFrame({ sequence: 2 }));
+
+    dropAndWait(RECONNECT_DELAYS_MS[0]);
+    FakeWebSocket.latest.open();
+    FakeWebSocket.latest.receive({
+      type: 'error',
+      code: 'meeting_ended',
+      message: 'This meeting has already ended.',
+      retryable: false,
+    });
+    expect(socket.getSnapshot().status).toBe('failed');
+    expect(loader.last.after).toBe(2);
+    loader.last.resolve(stored(3));
+    await settle();
+
+    expect(sequences(socket)).toEqual([1, 2, 3]);
+  });
+
+  it('checks for missed lines once more when the stream completes', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    FakeWebSocket.latest.accept('mock');
+    loader.last.resolve([]);
+    await settle();
+    FakeWebSocket.latest.receive(transcriptFrame({ sequence: 1 }));
+
+    FakeWebSocket.latest.receive({ type: 'status', status: 'stream_complete' });
+    expect(loader.last.after).toBe(1);
+    loader.last.resolve(stored(2));
+    await settle();
+
+    expect(sequences(socket)).toEqual([1, 2]);
+    expect(socket.getSnapshot().streamComplete).toBe(true);
+  });
+
+  it('aborts a fetch in flight on disconnect and ignores its answer', async () => {
+    const loader = manualLoader();
+    const socket = connect(loader.load);
+    FakeWebSocket.latest.accept();
+    const fetch = loader.last;
+
+    socket.disconnect();
+    expect(fetch.signal.aborted).toBe(true);
+    fetch.resolve(stored(1, 2));
+    await settle();
+
+    expect(socket.getSnapshot()).toMatchObject({ status: 'idle', segments: [], gapFill: 'idle' });
   });
 });

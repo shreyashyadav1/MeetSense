@@ -1,8 +1,9 @@
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { endMeeting, getMeeting } from '../services/api';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { endMeeting, getMeeting, getTranscript } from '../services/api';
+import { GAP_FILL_RETRY_DELAYS_MS, RECONNECT_DELAYS_MS } from '../services/websocket';
 import { FakeWebSocket, transcriptFrame } from '../test/fakeWebSocket';
 import type { Meeting } from '../types';
 import { MeetingRoom } from './MeetingRoom';
@@ -10,6 +11,7 @@ import { MeetingRoom } from './MeetingRoom';
 vi.mock('../services/api', () => ({
   getMeeting: vi.fn(),
   endMeeting: vi.fn(),
+  getTranscript: vi.fn(),
 }));
 
 const meeting: Meeting = {
@@ -23,10 +25,17 @@ const meeting: Meeting = {
 const DEMO_BADGE = 'Demo mode';
 const DEMO_EXPLANATION = /plays a scripted sample meeting\. Your microphone isn’t transcribed/;
 
+const GAP_FILL_FAILED = /Lines from while the connection was down couldn’t be loaded/;
+
 beforeEach(() => {
   FakeWebSocket.install();
   vi.mocked(getMeeting).mockResolvedValue(meeting);
   vi.mocked(endMeeting).mockResolvedValue({ ...meeting, status: 'ended' });
+  vi.mocked(getTranscript).mockResolvedValue([]);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 async function renderRoom() {
@@ -86,6 +95,58 @@ describe('MeetingRoom', () => {
     await userEvent.click(screen.getByRole('button', { name: 'Reconnect' }));
     expect(FakeWebSocket.instances).toHaveLength(2);
     expect(screen.getByText('Connecting…')).toBeInTheDocument();
+  });
+
+  it('shows lines missed while reconnecting once they are loaded', async () => {
+    const ws = await renderRoom();
+    act(() => {
+      ws.accept('mock');
+      ws.receive(transcriptFrame({ sequence: 1, speaker: 'Alice', text: 'Before the drop.' }));
+    });
+    vi.mocked(getTranscript).mockResolvedValue([
+      {
+        id: 'segment-2',
+        meeting_id: 'm1',
+        speaker: 'Bob',
+        text: 'While you were away.',
+        timestamp: 4,
+        confidence: 0.9,
+        is_final: true,
+        sequence: 2,
+      },
+    ]);
+
+    vi.useFakeTimers();
+    act(() => ws.serverClose(1006));
+    await act(() => vi.advanceTimersByTimeAsync(RECONNECT_DELAYS_MS[0]));
+    act(() => {
+      FakeWebSocket.latest.accept('mock');
+      FakeWebSocket.latest.receive(transcriptFrame({ sequence: 3, speaker: 'Alice', text: 'Back.' }));
+    });
+    await act(() => vi.advanceTimersByTimeAsync(0));
+
+    expect(getTranscript).toHaveBeenLastCalledWith('m1', {
+      afterSequence: 1,
+      signal: expect.any(AbortSignal),
+    });
+    const lines = ['Before the drop.', 'While you were away.', 'Back.'].map((text) => screen.getByText(text));
+    expect(lines[0].compareDocumentPosition(lines[1]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(lines[1].compareDocumentPosition(lines[2]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(screen.queryByText(GAP_FILL_FAILED)).not.toBeInTheDocument();
+  });
+
+  it('shows a quiet note when missed lines cannot be loaded', async () => {
+    vi.mocked(getTranscript).mockRejectedValue(new Error('Network Error'));
+    const ws = await renderRoom();
+
+    vi.useFakeTimers();
+    act(() => ws.accept('mock'));
+    const retries = GAP_FILL_RETRY_DELAYS_MS.reduce((total, delayMs) => total + delayMs, 0);
+    await act(() => vi.advanceTimersByTimeAsync(retries));
+
+    expect(getTranscript).toHaveBeenCalledTimes(1 + GAP_FILL_RETRY_DELAYS_MS.length);
+    expect(screen.getByText(GAP_FILL_FAILED)).toHaveAttribute('role', 'status');
+    expect(screen.getByText('Live')).toBeInTheDocument();
   });
 
   it('asks before ending, and keeps the meeting going if the user changes their mind', async () => {

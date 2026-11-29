@@ -32,8 +32,15 @@ export async function endMeeting(id: string): Promise<Meeting> {
   return response.data;
 }
 
-export async function getTranscript(id: string): Promise<TranscriptSegment[]> {
-  const response = await apiClient.get<TranscriptSegment[]>(`${meetingPath(id)}/transcript`);
+/** The stored final segments in sequence order; `afterSequence` keeps only those numbered above it. */
+export async function getTranscript(
+  id: string,
+  { afterSequence, signal }: { afterSequence?: number; signal?: AbortSignal } = {},
+): Promise<TranscriptSegment[]> {
+  const response = await apiClient.get<TranscriptSegment[]>(`${meetingPath(id)}/transcript`, {
+    params: afterSequence === undefined ? undefined : { after_sequence: afterSequence },
+    signal,
+  });
   return response.data;
 }
 

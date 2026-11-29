@@ -254,6 +254,12 @@ const MeetingRoomView: React.FC<{ meetingId: string }> = ({ meetingId }) => {
               <StatusBadge status={connectionStatus} complete={stream.streamComplete} />
             </p>
             <StreamNotice stream={stream} meetingHref={`/meeting/${meetingId}`} />
+            {stream.gapFill === 'failed' && (
+              <p className="rail-note" role="status">
+                Lines from while the connection was down couldn’t be loaded. The meeting page has the
+                full transcript.
+              </p>
+            )}
           </section>
 
           {speakers.length > 0 && (

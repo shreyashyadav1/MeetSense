@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { LiveSegment } from '../types';
-import { applySegment, EMPTY_TRANSCRIPT, type TranscriptState } from './transcript';
+import type { LiveSegment, TranscriptSegment } from '../types';
+import { applySegment, EMPTY_TRANSCRIPT, storedFinal, type TranscriptState } from './transcript';
 
 function segment(sequence: number, overrides: Partial<LiveSegment> = {}): LiveSegment {
   return {
@@ -63,5 +63,39 @@ describe('applySegment', () => {
     const state = apply(segment(1), segment(3), interim(4), segment(2));
     expect(state.interim?.sequence).toBe(4);
     expect(state.segments.map((s) => s.sequence)).toEqual([1, 2, 3]);
+  });
+});
+
+describe('storedFinal', () => {
+  const stored: TranscriptSegment = {
+    id: 'seg-3',
+    meeting_id: 'm1',
+    speaker: 'Alice',
+    text: 'Stored line.',
+    timestamp: 12.5,
+    confidence: 0.9,
+    is_final: true,
+    sequence: 3,
+  };
+
+  it('turns a stored segment into a live final', () => {
+    expect(storedFinal(stored)).toEqual({ ...stored, is_final: true, sequence: 3 });
+    expect(storedFinal({ ...stored, is_final: undefined })?.is_final).toBe(true);
+  });
+
+  it('rejects segments that cannot be ordered or are not final', () => {
+    expect(storedFinal({ ...stored, sequence: undefined })).toBeNull();
+    expect(storedFinal({ ...stored, sequence: 2.5 })).toBeNull();
+    expect(storedFinal({ ...stored, is_final: false })).toBeNull();
+    expect(storedFinal({ ...stored, id: 7 } as unknown as TranscriptSegment)).toBeNull();
+  });
+
+  it('merges with live finals by sequence, without duplicates', () => {
+    const live = apply(segment(1), segment(3));
+    const merged = [stored, { ...stored, id: 'seg-2', sequence: 2 }]
+      .map((s) => storedFinal(s))
+      .filter((s) => s !== null)
+      .reduce(applySegment, live);
+    expect(merged.segments.map((s) => s.sequence)).toEqual([1, 2, 3]);
   });
 });
