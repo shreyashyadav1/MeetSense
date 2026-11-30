@@ -86,6 +86,8 @@ class Settings(BaseSettings):
     groq_timeout_seconds: float = Field(default=30, gt=0)
     # Longer transcripts are shortened (start and end kept) before prompting.
     ai_max_transcript_chars: int = Field(default=32_000, ge=1_000)
+    # Generate insights in the background when a meeting ends (needs GROQ_API_KEY).
+    auto_insights_on_end: bool = True
 
     # --- GitHub Issues export -----------------------------------------------
     # Export is enabled only when all three are set. The token needs Issues

@@ -174,6 +174,114 @@ def test_get_insights_before_summarize_is_404(client: TestClient) -> None:
     assert client.get(f"/api/meetings/{meeting['id']}/insights").status_code == 404
 
 
+# The TestClient runs background tasks before it returns the response, so the
+# insights queued by /end are already stored when the call comes back.
+
+
+def test_ending_a_meeting_generates_insights(client: TestClient, fake_groq: type[FakeGroq]) -> None:
+    meeting = create_meeting(client)
+    seed_transcript(client, meeting["id"])
+    fake_groq.reset(VALID_INSIGHTS)
+
+    assert client.post(f"/api/meetings/{meeting['id']}/end").status_code == 200
+
+    assert len(fake_groq.requests_made()) == 1
+    insights = client.get(f"/api/meetings/{meeting['id']}/insights")
+    assert insights.status_code == 200
+    assert insights.json()["summary"] == VALID_INSIGHTS["summary"]
+    # A later summarize returns the stored insights without another model call.
+    summarize = client.post(f"/api/meetings/{meeting['id']}/summarize")
+    assert summarize.json() == insights.json()
+    assert len(fake_groq.requests_made()) == 1
+    usage = client.get(f"/api/meetings/{meeting['id']}/usage").json()
+    assert usage["insights"]["calls"] == 1
+
+
+def test_ending_a_meeting_keeps_existing_insights(
+    client: TestClient, fake_groq: type[FakeGroq]
+) -> None:
+    meeting = create_meeting(client)
+    seed_transcript(client, meeting["id"])
+    fake_groq.reset(VALID_INSIGHTS)
+    first = client.post(f"/api/meetings/{meeting['id']}/summarize").json()
+
+    client.post(f"/api/meetings/{meeting['id']}/end")
+
+    assert len(fake_groq.requests_made()) == 1
+    assert client.get(f"/api/meetings/{meeting['id']}/insights").json() == first
+
+
+def test_ending_without_a_transcript_skips_insights(
+    client: TestClient, fake_groq: type[FakeGroq]
+) -> None:
+    meeting = create_meeting(client)
+    assert client.post(f"/api/meetings/{meeting['id']}/end").status_code == 200
+    assert fake_groq.requests_made() == []
+    assert client.get(f"/api/meetings/{meeting['id']}/insights").status_code == 404
+
+
+def test_ending_without_groq_key_skips_insights(client: TestClient) -> None:
+    meeting = create_meeting(client)
+    seed_transcript(client, meeting["id"])
+    assert client.post(f"/api/meetings/{meeting['id']}/end").status_code == 200
+    assert client.get(f"/api/meetings/{meeting['id']}/insights").status_code == 404
+
+
+def test_automatic_insights_can_be_turned_off(
+    client: TestClient, fake_groq: type[FakeGroq], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "auto_insights_on_end", False)
+    meeting = create_meeting(client)
+    seed_transcript(client, meeting["id"])
+    assert client.post(f"/api/meetings/{meeting['id']}/end").status_code == 200
+    assert fake_groq.requests_made() == []
+    assert client.get(f"/api/meetings/{meeting['id']}/insights").status_code == 404
+
+
+def test_automatic_insights_failure_leaves_the_meeting_ended(
+    client: TestClient, fake_groq: type[FakeGroq]
+) -> None:
+    meeting = create_meeting(client)
+    seed_transcript(client, meeting["id"])
+    fake_groq.reset(groq.APIConnectionError(message="upstream down", request=GROQ_REQUEST))
+
+    ended = client.post(f"/api/meetings/{meeting['id']}/end")
+
+    assert ended.status_code == 200
+    assert ended.json()["status"] == "ended"
+    assert client.get(f"/api/meetings/{meeting['id']}/insights").status_code == 404
+    # The user can still generate them by hand.
+    fake_groq.reset(VALID_INSIGHTS)
+    assert client.post(f"/api/meetings/{meeting['id']}/summarize").status_code == 200
+
+
+def test_get_insights_is_202_while_generating(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.api import meetings
+
+    meeting = create_meeting(client)
+    monkeypatch.setattr(meetings, "_queued_insights", {meeting["id"]})
+
+    response = client.get(f"/api/meetings/{meeting['id']}/insights")
+
+    assert response.status_code == 202
+    assert response.json() == {"status": "generating"}
+
+
+def test_get_insights_is_202_while_a_summarize_holds_the_lock(client: TestClient) -> None:
+    from app.api import meetings
+
+    meeting = create_meeting(client)
+
+    async def held() -> bool:
+        async with meetings._insights_lock(meeting["id"]):
+            return meetings._insights_in_progress(meeting["id"])
+
+    assert client.portal.call(held) is True
+    assert meetings._insights_in_progress(meeting["id"]) is False
+
+
 @pytest.mark.parametrize(
     "replies",
     [
