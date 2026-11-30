@@ -94,6 +94,9 @@ async def _generate_and_save(meeting: Meeting, *, force: bool) -> MeetingInsight
             )
         finally:
             await _store_usage(usage)
+            # Any finished attempt settles the question a queued run would answer,
+            # so a run that never started can't leave /insights at 202.
+            _queued_insights.discard(meeting.id)
         return await meeting_store.save_insights(insights)
 
 

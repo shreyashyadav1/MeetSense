@@ -364,3 +364,18 @@ def test_database_outage_without_fallback_is_503(
     response = client.get("/api/meetings/anything")
     assert response.status_code == 503
     assert response.json() == {"detail": "The database is unavailable. Please try again."}
+
+
+def test_a_finished_summarize_clears_a_stale_queued_run(
+    client: TestClient, fake_groq: type[FakeGroq], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from app.api import meetings
+
+    meeting = create_meeting(client)
+    seed_transcript(client, meeting["id"])
+    monkeypatch.setattr(meetings, "_queued_insights", {meeting["id"]})
+    fake_groq.reset(groq.APIConnectionError(message="upstream down", request=GROQ_REQUEST))
+
+    assert client.post(f"/api/meetings/{meeting['id']}/summarize").status_code == 502
+
+    assert client.get(f"/api/meetings/{meeting['id']}/insights").status_code == 404
