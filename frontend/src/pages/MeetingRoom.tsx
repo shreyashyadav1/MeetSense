@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { Link, useParams, useNavigate } from 'react-router-dom';
+import { Link, useParams, useNavigate } from 'react-router';
 import { AlertCircle, FlaskConical, Loader2, MicOff, RotateCw, Square } from 'lucide-react';
 import { Layout } from '../components/Layout';
 import { LevelTrace } from '../components/LevelTrace';

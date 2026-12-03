@@ -1,5 +1,5 @@
 import React, { useMemo } from 'react';
-import { Link, useParams } from 'react-router-dom';
+import { Link, useParams } from 'react-router';
 import { ArrowLeft, Loader2 } from 'lucide-react';
 import { InsightsPanel } from '../components/InsightsPanel';
 import { Layout } from '../components/Layout';
