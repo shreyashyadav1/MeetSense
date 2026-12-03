@@ -5,7 +5,7 @@ import { MeetingDetails } from './pages/MeetingDetails';
 
 function App() {
   return (
-    <BrowserRouter future={{ v7_startTransition: true, v7_relativeSplatPath: true }}>
+    <BrowserRouter>
       <Routes>
         <Route path="/" element={<Dashboard />} />
         <Route path="/meeting/:id/live" element={<MeetingRoom />} />
