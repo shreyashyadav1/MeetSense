@@ -1,5 +1,5 @@
 import React from 'react';
-import { Link } from 'react-router-dom';
+import { Link } from 'react-router';
 import type { Meeting } from '../types';
 import { formatDuration, formatTime } from '../utils/format';
 

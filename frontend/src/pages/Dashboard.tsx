@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router';
 import { AlertCircle, Loader2, Plus, RefreshCw } from 'lucide-react';
 import { Layout } from '../components/Layout';
 import { MeetingListItem } from '../components/MeetingListItem';

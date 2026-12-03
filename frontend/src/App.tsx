@@ -1,4 +1,4 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
+import { BrowserRouter, Routes, Route, Navigate } from 'react-router';
 import { Dashboard } from './pages/Dashboard';
 import { MeetingRoom } from './pages/MeetingRoom';
 import { MeetingDetails } from './pages/MeetingDetails';
