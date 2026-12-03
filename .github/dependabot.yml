@@ -1,0 +1,42 @@
+# Weekly version updates. Minor and patch updates arrive as one grouped pull request per
+# ecosystem; each major update gets its own. Dependabot alerts and security updates are
+# repository settings, so they are not configured here.
+version: 2
+updates:
+  # backend/requirements.txt and requirements-dev.txt (pyproject.toml holds tool config only).
+  - package-ecosystem: pip
+    directory: /backend
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      python-minor-and-patch:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: build
+      include: scope
+
+  - package-ecosystem: npm
+    directory: /frontend
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      npm-minor-and-patch:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: build
+      include: scope
+
+  # Keeps the SHA-pinned actions current; the version comment is updated with the SHA.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 3
+    groups:
+      actions-minor-and-patch:
+        update-types: [minor, patch]
+    commit-message:
+      prefix: ci
+      include: scope

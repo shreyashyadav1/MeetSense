@@ -14,8 +14,10 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request cancels the run it replaces. Each run on master gets a
+# group of its own (its run id), so runs on master are never cancelled or queued behind each other.
 concurrency:
-  group: backend-ci-${{ github.ref }}
+  group: backend-ci-${{ github.ref == 'refs/heads/master' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -53,9 +55,11 @@ jobs:
       TEST_REDIS_URL: redis://localhost:6379/0
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: backend/.python-version
           cache: pip
