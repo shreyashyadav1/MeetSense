@@ -7,7 +7,8 @@ from datetime import UTC, datetime
 from typing import Annotated
 from weakref import WeakValueDictionary
 
-from fastapi import APIRouter, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Header, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
 
 from app.core.config import settings
 from app.core.rate_limit import limiter
@@ -57,6 +58,63 @@ def _insights_lock(meeting_id: str) -> asyncio.Lock:
     return _lock_for(_insight_locks, meeting_id)
 
 
+# Meetings whose insights were queued when they ended but not finished yet. The
+# id is added before the end response is sent, so a client that asks for the
+# insights straight away sees "generating" rather than "none yet".
+_queued_insights: set[str] = set()
+
+
+def _insights_in_progress(meeting_id: str) -> bool:
+    lock = _insight_locks.get(meeting_id)
+    return meeting_id in _queued_insights or (lock is not None and lock.locked())
+
+
+class NoTranscriptError(Exception):
+    """The meeting has no final segments to summarize."""
+
+
+async def _generate_and_save(meeting: Meeting, *, force: bool) -> MeetingInsights:
+    """Stored insights unless ``force``; otherwise one model call, saved.
+
+    Holds the meeting's insights lock, so a manual request and the automatic
+    run at meeting end share one call. Raises NoTranscriptError and the
+    ai_service errors.
+    """
+    async with _insights_lock(meeting.id):
+        if not force and (cached := await meeting_store.get_insights(meeting.id)) is not None:
+            return cached
+
+        segments = [s for s in await meeting_store.get_segments(meeting.id) if s.is_final]
+        if not segments:
+            raise NoTranscriptError
+        usage: list[UsageEvent] = []
+        try:
+            insights = await generate_insights(
+                meeting_id=meeting.id, meeting_title=meeting.title, segments=segments, usage=usage
+            )
+        finally:
+            await _store_usage(usage)
+            # Any finished attempt settles the question a queued run would answer,
+            # so a run that never started can't leave /insights at 202.
+            _queued_insights.discard(meeting.id)
+        return await meeting_store.save_insights(insights)
+
+
+async def _generate_after_end(meeting: Meeting) -> None:
+    """Background job queued by end_meeting. Failures are logged, never raised;
+    the user can still generate the insights by hand."""
+    try:
+        await _generate_and_save(meeting, force=False)
+    except NoTranscriptError:
+        logger.info("Meeting %s ended without a transcript; no insights generated", meeting.id)
+    except (AINotConfiguredError, AIUpstreamError, AIResponseError) as error:
+        logger.warning("Automatic insights failed for meeting %s: %s", meeting.id, error)
+    except Exception:
+        logger.exception("Automatic insights failed for meeting %s", meeting.id)
+    finally:
+        _queued_insights.discard(meeting.id)
+
+
 async def _get_meeting_or_404(meeting_id: str) -> Meeting:
     meeting = await meeting_store.get_meeting(meeting_id)
     if meeting is None:
@@ -95,7 +153,9 @@ async def get_meeting(meeting_id: str) -> Meeting:
     summary="End an active meeting",
     responses={404: {"description": "Unknown meeting"}, 409: {"description": "Already ended"}},
 )
-async def end_meeting(meeting_id: str) -> Meeting:
+async def end_meeting(meeting_id: str, background_tasks: BackgroundTasks) -> Meeting:
+    """Mark the meeting ended. With ``AUTO_INSIGHTS_ON_END`` (default on) and AI
+    configured, insights are generated in the background after the response."""
     meeting = await _get_meeting_or_404(meeting_id)
     if meeting.status == "ended":
         raise HTTPException(
@@ -104,6 +164,9 @@ async def end_meeting(meeting_id: str) -> Meeting:
     ended = await meeting_store.end_meeting(meeting_id)
     if ended is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail=f"Meeting '{meeting_id}' not found.")
+    if settings.auto_insights_on_end and settings.ai_configured:
+        _queued_insights.add(meeting_id)
+        background_tasks.add_task(_generate_after_end, ended)
     return ended
 
 
@@ -156,34 +219,23 @@ async def summarize_meeting(
     Returns the stored insights unless ``force=true``.
     """
     meeting = await _get_meeting_or_404(meeting_id)
-    async with _insights_lock(meeting_id):
-        if not force and (cached := await meeting_store.get_insights(meeting_id)) is not None:
-            return cached
-
-        segments = [s for s in await meeting_store.get_segments(meeting_id) if s.is_final]
-        if not segments:
-            raise HTTPException(
-                status.HTTP_400_BAD_REQUEST, detail="No transcript available to summarize."
-            )
-        usage: list[UsageEvent] = []
-        try:
-            insights = await generate_insights(
-                meeting_id=meeting_id, meeting_title=meeting.title, segments=segments, usage=usage
-            )
-        except AINotConfiguredError:
-            raise HTTPException(
-                status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail="AI insights are not configured on this server.",
-            ) from None
-        except (AIUpstreamError, AIResponseError) as error:
-            logger.warning("Insight generation failed for meeting %s: %s", meeting_id, error)
-            raise HTTPException(
-                status.HTTP_502_BAD_GATEWAY,
-                detail="The AI service could not generate insights. Please try again.",
-            ) from None
-        finally:
-            await _store_usage(usage)
-        return await meeting_store.save_insights(insights)
+    try:
+        return await _generate_and_save(meeting, force=force)
+    except NoTranscriptError:
+        raise HTTPException(
+            status.HTTP_400_BAD_REQUEST, detail="No transcript available to summarize."
+        ) from None
+    except AINotConfiguredError:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="AI insights are not configured on this server.",
+        ) from None
+    except (AIUpstreamError, AIResponseError) as error:
+        logger.warning("Insight generation failed for meeting %s: %s", meeting_id, error)
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            detail="The AI service could not generate insights. Please try again.",
+        ) from None
 
 
 async def _store_usage(events: list[UsageEvent]) -> None:
@@ -199,10 +251,19 @@ async def _store_usage(events: list[UsageEvent]) -> None:
     "/meetings/{meeting_id}/insights",
     response_model=MeetingInsights,
     summary="Get stored AI insights",
+    responses={
+        202: {"description": "Insights are being generated; ask again shortly"},
+        404: {"description": "Unknown meeting, or no insights yet"},
+    },
 )
-async def get_insights(meeting_id: str) -> MeetingInsights:
+async def get_insights(meeting_id: str) -> MeetingInsights | JSONResponse:
+    """The stored insights. While this process is generating them and none are
+    stored yet (after the meeting ended, or during a summarize request), 202
+    ``{"status": "generating"}``."""
     await _get_meeting_or_404(meeting_id)
     insights = await meeting_store.get_insights(meeting_id)
+    if insights is None and _insights_in_progress(meeting_id):
+        return JSONResponse({"status": "generating"}, status_code=status.HTTP_202_ACCEPTED)
     if insights is None:
         raise HTTPException(
             status.HTTP_404_NOT_FOUND,

@@ -1,6 +1,6 @@
 import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { apiClient, getTranscript, summarizeMeeting } from './api';
+import { apiClient, getInsights, getTranscript, summarizeMeeting } from './api';
 
 let requests: InternalAxiosRequestConfig[];
 const originalAdapter = apiClient.defaults.adapter;
@@ -42,5 +42,26 @@ describe('getTranscript', () => {
     await getTranscript('meeting-1', { afterSequence: 12, signal: controller.signal });
     expect(apiClient.getUri(requests[0])).toMatch(/\/transcript\?after_sequence=12$/);
     expect(requests[0].signal).toBe(controller.signal);
+  });
+});
+
+describe('getInsights', () => {
+  it('reports a 202 as still generating', async () => {
+    apiClient.defaults.adapter = (config) =>
+      Promise.resolve({
+        data: { status: 'generating' },
+        status: 202,
+        statusText: 'Accepted',
+        headers: {},
+        config,
+      });
+    await expect(getInsights('meeting-1')).resolves.toBe('generating');
+  });
+
+  it('returns the saved insights on a 200', async () => {
+    const saved = { id: 'i1', summary: 'Done.' };
+    apiClient.defaults.adapter = (config) =>
+      Promise.resolve({ data: saved, status: 200, statusText: 'OK', headers: {}, config });
+    await expect(getInsights('meeting-1')).resolves.toEqual(saved);
   });
 });
