@@ -14,8 +14,10 @@ on:
 permissions:
   contents: read
 
+# A newer push to the same pull request cancels the run it replaces. Each run on master gets a
+# group of its own (its run id), so runs on master are never cancelled or queued behind each other.
 concurrency:
-  group: backend-ci-${{ github.ref }}
+  group: backend-ci-${{ github.ref == 'refs/heads/master' && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
