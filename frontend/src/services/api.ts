@@ -55,7 +55,11 @@ export async function summarizeMeeting(
   return response.data;
 }
 
-export async function getInsights(id: string): Promise<MeetingInsights> {
+/**
+ * Saved insights, or 'generating' while the server is still producing them
+ * (HTTP 202, e.g. right after the meeting ends). No insights at all is a 404.
+ */
+export async function getInsights(id: string): Promise<MeetingInsights | 'generating'> {
   const response = await apiClient.get<MeetingInsights>(`${meetingPath(id)}/insights`);
-  return response.data;
+  return response.status === 202 ? 'generating' : response.data;
 }

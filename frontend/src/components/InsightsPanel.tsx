@@ -23,8 +23,15 @@ const SUMMARIZE_ERRORS: ErrorMessages = {
   },
 };
 
-/** Saved insights, or null when none have been generated yet (404). */
-function loadSavedInsights(meetingId: string): Promise<MeetingInsights | null> {
+// While the server generates insights (after the meeting ends), ask again at
+// this interval, up to the limit; Groq calls time out after 30 s and can retry.
+const POLL_INTERVAL_MS = 2000;
+const POLL_LIMIT_MS = 120_000;
+
+type SavedInsights = MeetingInsights | 'generating' | null;
+
+/** Saved insights, 'generating' while the server works on them, or null when none exist (404). */
+function loadSavedInsights(meetingId: string): Promise<SavedInsights> {
   return getInsights(meetingId).catch((error: unknown) => {
     if (getErrorStatus(error) === 404) return null;
     throw error;
@@ -65,6 +72,39 @@ export const InsightsPanel: React.FC<InsightsPanelProps> = ({
   const [generateError, setGenerateError] = useState<string | null>(null);
   const [copyState, setCopyState] = useState<CopyState>('idle');
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // What polling found after the first load said 'generating': the insights,
+  // or null when there were none in the end (or the poll gave up).
+  const [polled, setPolled] = useState<MeetingInsights | null | undefined>(undefined);
+  const serverGenerating =
+    saved.status === 'success' && saved.data === 'generating' && polled === undefined && !generated;
+
+  useEffect(() => {
+    if (!serverGenerating) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const startedAt = Date.now();
+    const poll = async () => {
+      let result: SavedInsights;
+      try {
+        result = await loadSavedInsights(meetingId);
+      } catch {
+        result = 'generating'; // a failed check is retried like a 202
+      }
+      if (cancelled) return;
+      if (result !== 'generating') {
+        setPolled(result);
+      } else if (Date.now() - startedAt >= POLL_LIMIT_MS) {
+        setPolled(null);
+      } else {
+        timer = setTimeout(() => void poll(), POLL_INTERVAL_MS);
+      }
+    };
+    timer = setTimeout(() => void poll(), POLL_INTERVAL_MS);
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [serverGenerating, meetingId]);
 
   useEffect(() => {
     return () => {
@@ -72,7 +112,9 @@ export const InsightsPanel: React.FC<InsightsPanelProps> = ({
     };
   }, []);
 
-  const insights = generated ?? (saved.status === 'success' ? saved.data : null);
+  const savedInsights =
+    saved.status === 'success' && saved.data !== 'generating' ? saved.data : null;
+  const insights = generated ?? polled ?? savedInsights;
   const error =
     generateError ??
     (saved.status === 'error'
@@ -129,6 +171,20 @@ export const InsightsPanel: React.FC<InsightsPanelProps> = ({
         <span className="skeleton" style={{ width: '92%' }} aria-hidden="true" />
         <span className="skeleton" style={{ width: '78%' }} aria-hidden="true" />
         <span className="skeleton" style={{ width: '54%' }} aria-hidden="true" />
+      </div>
+    );
+  }
+
+  if (serverGenerating) {
+    return (
+      <div className="insights-progress" role="status">
+        <Loader2 size={20} className="spin" aria-hidden="true" />
+        <div>
+          <p className="insights-progress__title">Generating insights from the meeting…</p>
+          <p className="insights-progress__text">
+            They started when the meeting ended and appear here as soon as they&rsquo;re ready.
+          </p>
+        </div>
       </div>
     );
   }

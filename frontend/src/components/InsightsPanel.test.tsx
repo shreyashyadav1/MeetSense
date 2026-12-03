@@ -1,6 +1,6 @@
-import { render, screen } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { getInsights, summarizeMeeting } from '../services/api';
 import { apiError } from '../test/apiError';
 import type { MeetingInsights, MeetingStatus } from '../types';
@@ -103,5 +103,62 @@ describe('InsightsPanel', () => {
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Couldn’t load the saved insights.');
     expect(screen.getByRole('button', { name: 'Generate insights' })).toBeEnabled();
+  });
+
+  describe('while the server generates insights after the meeting ends', () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it('shows progress, then the insights once they are saved', async () => {
+      vi.mocked(getInsights)
+        .mockResolvedValueOnce('generating')
+        .mockResolvedValueOnce('generating')
+        .mockResolvedValueOnce(insights('Automatic summary.'));
+      renderPanel();
+
+      expect(await screen.findByText('Generating insights from the meeting…')).toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Generate insights' })).not.toBeInTheDocument();
+
+      await act(() => vi.advanceTimersByTimeAsync(4000));
+
+      expect(await screen.findByText('Automatic summary.')).toBeInTheDocument();
+      expect(getInsights).toHaveBeenCalledTimes(3);
+      expect(summarizeMeeting).not.toHaveBeenCalled();
+    });
+
+    it('offers manual generation if the automatic run produced nothing', async () => {
+      vi.mocked(getInsights)
+        .mockResolvedValueOnce('generating')
+        .mockRejectedValueOnce(apiError(404, 'No insights found.'));
+      renderPanel();
+
+      expect(await screen.findByText('Generating insights from the meeting…')).toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(2000));
+
+      expect(await screen.findByRole('button', { name: 'Generate insights' })).toBeEnabled();
+    });
+
+    it('keeps polling through a failed check and gives up after two minutes', async () => {
+      vi.mocked(getInsights)
+        .mockResolvedValueOnce('generating')
+        .mockRejectedValueOnce(apiError(500))
+        .mockResolvedValue('generating');
+      renderPanel();
+
+      expect(await screen.findByText('Generating insights from the meeting…')).toBeInTheDocument();
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(screen.getByText('Generating insights from the meeting…')).toBeInTheDocument();
+
+      await act(() => vi.advanceTimersByTimeAsync(62_000));
+
+      expect(await screen.findByRole('button', { name: 'Generate insights' })).toBeEnabled();
+      const calls = vi.mocked(getInsights).mock.calls.length;
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(getInsights).toHaveBeenCalledTimes(calls);
+    });
   });
 });
