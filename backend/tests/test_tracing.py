@@ -87,6 +87,16 @@ def test_request_span_is_named_after_the_route_and_continues_the_caller(
     assert span.status.status_code == StatusCode.UNSET
 
 
+def test_framework_spans_are_off_so_each_request_has_one_server_span(
+    client: TestClient, spans: InMemorySpanExporter
+) -> None:
+    client.get("/health")
+
+    scopes = {s.instrumentation_scope.name for s in spans.get_finished_spans()}
+    assert "fastapi" not in scopes
+    assert len([s for s in spans.get_finished_spans() if s.kind == SpanKind.SERVER]) == 1
+
+
 def test_every_response_names_its_trace(client: TestClient) -> None:
     first = client.get("/health").headers[TRACE_ID_HEADER]
     second = client.get("/health").headers[TRACE_ID_HEADER]
