@@ -1,6 +1,6 @@
 import axios from 'axios';
 import { apiConfig } from '../config';
-import type { Meeting, TranscriptSegment, MeetingInsights } from '../types';
+import type { ActionItemExport, Meeting, MeetingInsights, TranscriptSegment } from '../types';
 
 export const apiClient = axios.create({
   baseURL: apiConfig.apiBaseUrl,
@@ -62,4 +62,28 @@ export async function summarizeMeeting(
 export async function getInsights(id: string): Promise<MeetingInsights | 'generating'> {
   const response = await apiClient.get<MeetingInsights>(`${meetingPath(id)}/insights`);
   return response.status === 202 ? 'generating' : response.data;
+}
+
+/** Whether the server can file action items as GitHub issues (all its export settings are set). */
+export async function isGitHubExportConfigured(): Promise<boolean> {
+  const response = await apiClient.get<{ github_export?: string }>('/health');
+  return response.data.github_export === 'configured';
+}
+
+/**
+ * Files the action items at `items` (indexes into the insights' action_items)
+ * as GitHub issues. Items an earlier export already filed come back with
+ * `created: false` instead of being filed again, so retrying is safe.
+ */
+export async function exportActionItems(
+  id: string,
+  items: number[],
+  exportKey: string,
+): Promise<ActionItemExport> {
+  const response = await apiClient.post<ActionItemExport>(
+    `${meetingPath(id)}/action-items/github-issues`,
+    { items },
+    { headers: { 'X-Export-Key': exportKey } },
+  );
+  return response.data;
 }

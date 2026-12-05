@@ -5,6 +5,7 @@ import { getInsights, summarizeMeeting } from '../services/api';
 import { getApiErrorMessage, getErrorStatus, type ErrorMessages } from '../services/errors';
 import type { MeetingInsights, MeetingStatus } from '../types';
 import { formatTime } from '../utils/format';
+import { ActionItems } from './ActionItems';
 import './InsightsPanel.css';
 
 interface InsightsPanelProps {
@@ -244,11 +245,15 @@ export const InsightsPanel: React.FC<InsightsPanelProps> = ({
         )}
       </section>
 
-      <InsightList
-        title="Action items"
-        items={insights.action_items}
-        emptyText="No action items came up."
-      />
+      <section className="insight">
+        <h3>Action items</h3>
+        {/* Keyed by generation so choices and filed issues reset when the items are regenerated. */}
+        <ActionItems
+          key={insights.generated_at}
+          meetingId={meetingId}
+          items={insights.action_items}
+        />
+      </section>
       <InsightList title="Decisions" items={insights.decisions} emptyText="No decisions were made." />
       <InsightList
         title="Open questions"

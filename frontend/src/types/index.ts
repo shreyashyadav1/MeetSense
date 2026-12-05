@@ -34,6 +34,20 @@ export interface MeetingInsights {
   generated_at: string;
 }
 
+/** One issue from an action-item export; `created` is false when an earlier export filed it. */
+export interface ExportedIssue {
+  action_item: string;
+  number: number;
+  url: string;
+  created: boolean;
+}
+
+export interface ActionItemExport {
+  /** The repository the issues are in, as `owner/name`. */
+  repository: string;
+  issues: ExportedIssue[];
+}
+
 // ---------------------------------------------------------------------------
 // Live stream protocol: /ws/meetings/{id}/stream
 // ---------------------------------------------------------------------------

@@ -1,0 +1,98 @@
+.action-items {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-3);
+}
+
+.action-items__list {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  list-style: none;
+}
+
+.action-items__item {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-1) var(--space-3);
+}
+
+.action-items__choice {
+  display: flex;
+  flex: 1 1 18rem;
+  align-items: baseline;
+  gap: var(--space-3);
+  cursor: pointer;
+}
+
+.action-items__choice input {
+  flex: none;
+  width: 1.125rem;
+  height: 1.125rem;
+  /* Lines the box up with the first line of text at this font size. */
+  transform: translateY(0.15em);
+  accent-color: var(--ink);
+  cursor: pointer;
+}
+
+.action-items__choice input:disabled,
+.action-items__choice input:disabled + span {
+  cursor: default;
+}
+
+.action-items__issue {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--ink);
+  font-family: var(--font-room);
+  font-stretch: 87.5%;
+  font-size: var(--text-sm);
+  font-variant-numeric: tabular-nums;
+  text-underline-offset: 0.2em;
+}
+
+.action-items__earlier {
+  color: var(--graphite);
+}
+
+.action-items__export {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: var(--space-3) var(--space-4);
+  padding-top: var(--space-2);
+}
+
+.action-items__hint {
+  flex: 1 1 100%;
+  color: var(--graphite);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+
+.action-items__key {
+  flex: 0 1 16rem;
+}
+
+.action-items__result {
+  min-height: 1.25rem;
+  color: var(--graphite);
+  font-size: var(--text-sm);
+}
+
+.action-items__result:empty {
+  min-height: 0;
+}
+
+@media (pointer: coarse) {
+  .action-items__choice {
+    min-height: 2.75rem;
+    align-items: center;
+  }
+
+  .action-items__choice input {
+    transform: none;
+  }
+}
