@@ -1,6 +1,13 @@
 import type { AxiosAdapter, InternalAxiosRequestConfig } from 'axios';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { apiClient, getInsights, getTranscript, summarizeMeeting } from './api';
+import {
+  apiClient,
+  exportActionItems,
+  getInsights,
+  getTranscript,
+  isGitHubExportConfigured,
+  summarizeMeeting,
+} from './api';
 
 let requests: InternalAxiosRequestConfig[];
 const originalAdapter = apiClient.defaults.adapter;
@@ -64,4 +71,39 @@ describe('getInsights', () => {
       Promise.resolve({ data: saved, status: 200, statusText: 'OK', headers: {}, config });
     await expect(getInsights('meeting-1')).resolves.toEqual(saved);
   });
+});
+
+describe('exportActionItems', () => {
+  it('posts the chosen indexes with the export key header', async () => {
+    await exportActionItems('meeting 1', [2, 0], 'k3y');
+    expect(requests[0]).toMatchObject({
+      method: 'post',
+      url: '/api/meetings/meeting%201/action-items/github-issues',
+      data: JSON.stringify({ items: [2, 0] }),
+    });
+    expect(requests[0].headers.get('X-Export-Key')).toBe('k3y');
+  });
+});
+
+describe('isGitHubExportConfigured', () => {
+  function healthReturns(data: unknown) {
+    apiClient.defaults.adapter = (config) => {
+      requests.push(config);
+      return Promise.resolve({ data, status: 200, statusText: 'OK', headers: {}, config });
+    };
+  }
+
+  it('reads the github_export field of /health', async () => {
+    healthReturns({ github_export: 'configured' });
+    await expect(isGitHubExportConfigured()).resolves.toBe(true);
+    expect(requests[0]).toMatchObject({ method: 'get', url: '/health' });
+  });
+
+  it.each([{ github_export: 'not_configured' }, {}])(
+    'is false for %j (including servers older than the field)',
+    async (data) => {
+      healthReturns(data);
+      await expect(isGitHubExportConfigured()).resolves.toBe(false);
+    },
+  );
 });

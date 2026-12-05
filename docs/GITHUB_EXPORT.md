@@ -23,6 +23,16 @@ X-Export-Key: <GITHUB_EXPORT_KEY>
 }
 ```
 
+## From the app
+
+When the server has export configured (`GET /health` reports
+`"github_export": "configured"`), each action item in a meeting's insights gets
+a checkbox and the panel offers **File as GitHub issues**. The first export asks
+for the export key, which the browser keeps for that tab only (session storage)
+and forgets if the server rejects it. Each filed item then links to its issue;
+items that an earlier export already filed are marked "filed earlier". Servers
+without export configured show the plain list.
+
 ## Setup
 
 Set these in `backend/.env` (export stays off, with a 503, until all three are set):

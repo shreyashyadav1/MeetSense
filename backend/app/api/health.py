@@ -29,4 +29,5 @@ async def health(response: Response) -> HealthResponse:
         redis="connected" if redis_ok else "unavailable",
         transcription=settings.transcription_mode,
         ai="configured" if settings.ai_configured else "not_configured",
+        github_export="configured" if settings.github_export_configured else "not_configured",
     )

@@ -9,6 +9,8 @@ import { InsightsPanel } from './InsightsPanel';
 vi.mock('../services/api', () => ({
   getInsights: vi.fn(),
   summarizeMeeting: vi.fn(),
+  isGitHubExportConfigured: vi.fn().mockResolvedValue(false),
+  exportActionItems: vi.fn(),
 }));
 
 function insights(summary: string): MeetingInsights {

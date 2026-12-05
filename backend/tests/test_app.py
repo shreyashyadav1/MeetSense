@@ -20,6 +20,7 @@ def test_health_in_demo_mode(client: TestClient) -> None:
         "redis": "unavailable",
         "transcription": "mock",
         "ai": "not_configured",
+        "github_export": "not_configured",
     }
 
 
@@ -34,6 +35,23 @@ def test_health_reports_configured_services_without_secrets(
     assert body["transcription"] == "deepgram"
     assert body["ai"] == "configured"
     assert "secret" not in response.text
+
+
+def test_health_reports_github_export_only_when_fully_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "github_token", "ghp-secret-token")
+    monkeypatch.setattr(settings, "github_repository", "acme/roadmap")
+    with TestClient(create_app()) as client:
+        # The export key is still missing, so exports would answer 503.
+        assert client.get("/health").json()["github_export"] == "not_configured"
+
+        monkeypatch.setattr(settings, "github_export_key", "export-secret-key")
+        response = client.get("/health")
+    assert response.json()["github_export"] == "configured"
+    # Neither the secrets nor the repository name are disclosed.
+    assert "secret" not in response.text
+    assert "acme" not in response.text
 
 
 def test_health_is_503_when_the_database_is_down_without_fallback(
