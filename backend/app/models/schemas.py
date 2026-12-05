@@ -85,6 +85,8 @@ class HealthResponse(BaseModel):
     redis: Literal["connected", "unavailable"]
     transcription: Literal["deepgram", "mock"]
     ai: Literal["configured", "not_configured"]
+    # Whether action items can be filed as GitHub issues (docs/GITHUB_EXPORT.md).
+    github_export: Literal["configured", "not_configured"]
 
 
 UsageKind = Literal["transcription", "insights"]
